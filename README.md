@@ -367,12 +367,14 @@ cancelled by age or similarity.
 A Todo is concrete work. Before writing `--next`, ask: "If someone were free
 right now, could they start this and finish it by working on it?"
 
-| Kind         | Test result                                       | Where it goes                                                                                       |
-| ------------ | ------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
-| Action       | Yes                                               | `--next` (a Todo)                                                                                   |
-| Timed action | Yes, at a known time                              | `todo-add --due-at <ISO-time>`, then `add --next-todo <uid>`                                        |
-| Watch        | No; waits on a sample, an event, or a time window | Repo `todo.md` (gate, evidence) and a scheduled task for the check time; mention it in `--progress` |
-| Disclaimer   | Not work ("not verified this round")              | `--progress` only                                                                                   |
+| Kind         | Test result                                                                           | Where it goes                                                                                       |
+| ------------ | ------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
+| Action       | Yes                                                                                   | `--next` (a Todo)                                                                                   |
+| Timed action | Yes, at a known time                                                                  | `todo-add --due-at <ISO-time>`, then `add --next-todo <uid>`                                        |
+| Watch        | No; waits on a sample, an event, or a time window                                     | Repo `todo.md` (gate, evidence) and a scheduled task for the check time; mention it in `--progress` |
+| Disclaimer   | Not concrete work (e.g., unpushed commit, awaiting deploy, "not verified this round") | `--progress` only (do not create `--next` or a Todo)                                                |
+
+Keep status caveats—such as unpushed local commits ("push on demand"), awaiting deployment/release, awaiting confirmation, or "not verified this round"—in the current snapshot's `--progress` only; do **not** create a `--next` item or Todo unless the user explicitly commits to executing it as concrete work.
 
 `--blocker` is for something that stops an action. Do not add `--next` items
 that restate the snapshot's own accomplishment. Each item has one owner:

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Changed
+
+- Clarify and emphasize in `skills/project-mgr/SKILL.md`, `README.md`, and `README_CN.md` that status caveats such as unpushed local commits (push-on-demand), awaiting deployment/release, and round-level verification disclaimers belong in the current snapshot's `--progress` only and must not create `--next` items or Todos.
+
 ## 0.5.3 - 2026-11-04
 
 ### Added
