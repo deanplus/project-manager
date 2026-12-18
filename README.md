@@ -526,7 +526,7 @@ old title fails; matching the edited title can return the stored snapshot with
 
 ## Read-only guard, `pmgr migrate`, and stdio MCP (`pmgr mcp`)
 
-Read-only CLI commands (`next`, `current`, `todos`, `projects`, `list`, `history`, `at`, `export`) open file-backed databases in SQLite read-only mode (`readonly: true, fileMustExist: true`) without creating missing files or running migrations. If the database does not exist, is empty (0 bytes), or is at an older schema version (< 6), the command fails explicitly with the resolved path and source (`PMGR_DB_PATH` vs default `$HOME`). Use `pmgr migrate [--json]` to upgrade an existing older ledger in place without adding business records.
+Read-only CLI commands (`next`, `current`, `todos`, `projects`, `list`, `history`, `at`, `export`) open file-backed databases in SQLite read-only mode (`readonly: true, fileMustExist: true`) without creating a missing ledger or running migrations. Missing, empty (0 bytes), and older schema version (< 6) errors identify the resolved path. Missing and empty file errors also identify the path source (`PMGR_DB_PATH` or default `$HOME`). SQLite databases in WAL mode may require access to existing WAL/shared-memory sidecar files or permission to create them in the parent directory, even for read-only queries. Use `pmgr migrate [--json]` to upgrade an existing older ledger in place without adding business records.
 
 For MCP clients that run local stdio servers (such as macOS Gemini App Local MCP), run:
 

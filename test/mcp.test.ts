@@ -751,6 +751,32 @@ test("runMcpStdio handles framing, chunking, oversized lines, stderr diagnostics
     );
     // Invalid JSON -> -32700
     input.write("{bad-json\n");
+    // Invalid UTF-8 in otherwise valid JSON must never create a Todo.
+    const invalidFrame = Buffer.concat([
+      Buffer.from(
+        '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"create_todo","arguments":{"title":"',
+      ),
+      Buffer.from([0xff]),
+      Buffer.from('"}}}\n'),
+    ]);
+    input.write(invalidFrame);
+    assert.equal(
+      db.prepare("SELECT COUNT(*) AS count FROM todos").pluck().get(),
+      0,
+    );
+    // A valid multi-byte character split across chunks is preserved.
+    const utf8Frame = Buffer.from(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 4,
+        method: "tools/call",
+        params: { name: "create_todo", arguments: { title: "测试" } },
+      }) + "\n",
+    );
+    const split = utf8Frame.indexOf(Buffer.from("测试")) + 1;
+    input.write(utf8Frame.subarray(0, split));
+    input.write(utf8Frame.subarray(split));
+    assert.equal(db.prepare("SELECT title FROM todos").pluck().get(), "测试");
     // Oversized line within single chunk -> -32600
     input.write("x".repeat(200) + "\n");
     // Oversized line split across chunks (triggers discarding across chunks)
@@ -780,9 +806,11 @@ test("runMcpStdio handles framing, chunking, oversized lines, stderr diagnostics
       );
     assert.equal(responses[0].id, 1);
     assert.equal(responses[1].error!.code, -32700);
-    assert.equal(responses[2].error!.code, -32600);
-    assert.equal(responses[3].error!.code, -32600);
-    assert.deepEqual(responses[4], { jsonrpc: "2.0", id: 2, result: {} });
+    assert.equal(responses[2].error!.code, -32700);
+    assert.equal(responses[3].id, 4);
+    assert.equal(responses[4].error!.code, -32600);
+    assert.equal(responses[5].error!.code, -32600);
+    assert.deepEqual(responses[6], { jsonrpc: "2.0", id: 2, result: {} });
 
     // 2. runMcpStdio opening own DB with init: true, string-encoded stream, and error cleanup path
     const ownInput = new PassThrough();
@@ -915,7 +943,11 @@ test("stdio MCP exits on SIGTERM even when the client keeps stdin open", async (
   );
   const timeout = setTimeout(() => child.kill("SIGKILL"), 5000);
   try {
-    child.stderr.once("data", () => child.kill("SIGTERM"));
+    // Wait for a protocol response so the signal handlers are installed.
+    child.stdout.once("data", () => child.kill("SIGTERM"));
+    child.stdin.write(
+      JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }) + "\n",
+    );
     const result = await new Promise<{
       code: number | null;
       signal: NodeJS.Signals | null;

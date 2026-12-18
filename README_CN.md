@@ -457,7 +457,7 @@ migration 6 增加可空列，不做推断回填。portable v5 要求三个元�
 
 ## 只读防呆、`pmgr migrate` 与本地 stdio MCP（`pmgr mcp`）
 
-只读 CLI 命令（`next`、`current`、`todos`、`projects`、`list`、`history`、`at`、`export`）现在以 SQLite 只读模式打开磁盘数据库（`readonly: true, fileMustExist: true`），不会在文件不存在时静默新建空库，也不会触发 schema 写入迁移。若目标库不存在、为空文件（0 字节）或版本低于 6，会直接报错并打印解析后的绝对路径与来源（`PMGR_DB_PATH` 或默认 `$HOME`）。旧版账本可通过 `pmgr migrate [--json]` 原地升级，无需写入业务记录。
+只读 CLI 命令（`next`、`current`、`todos`、`projects`、`list`、`history`、`at`、`export`）现在以 SQLite 只读模式打开磁盘数据库（`readonly: true, fileMustExist: true`），不会在文件不存在时静默新建空库，也不会触发 schema 写入迁移。若目标库不存在、为空文件（0 字节）或版本低于 6，会直接报错并打印解析后的绝对路径。文件不存在或为零字节时还会打印路径来源（`PMGR_DB_PATH` 或默认 `$HOME`）。SQLite 数据库采用 WAL 模式时，即使只读查询也可能需要访问已有的 WAL 和共享内存文件，或具备在父目录创建这些文件的权限。旧版账本可通过 `pmgr migrate [--json]` 原地升级，无需写入业务记录。
 
 支持本地 stdio MCP 的桌面客户端（例如 macOS Gemini App 的「自定义 > 关联应用 > + 自定义 > 本地 MCP」）可直接通过绝对路径启动：
 

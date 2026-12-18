@@ -10,7 +10,7 @@
 
 ### Changed
 
-- Read-only CLI commands (`next`, `current`, `todos`, `projects`, `list`, `history`, `at`, `export`) now open file-backed ledgers in SQLite read-only mode (`readonly: true, fileMustExist: true`) and fail explicitly with resolved path and source on missing, empty (0-byte), corrupted, unmigrated (< 6), or newer (> 6) databases instead of silently initializing an empty ledger. `:memory:` remains supported.
+- Read-only CLI commands (`next`, `current`, `todos`, `projects`, `list`, `history`, `at`, `export`) now open file-backed ledgers in SQLite read-only mode (`readonly: true, fileMustExist: true`) and reject missing, empty (0-byte), incomplete-schema, unmigrated (< 6), or newer (> 6) ledgers. Missing and empty file errors identify the resolved path and its source. SQLite WAL sidecar permissions may still be required. `:memory:` remains supported.
 - Clarify and emphasize in `skills/project-mgr/SKILL.md`, `README.md`, and `README_CN.md` that status caveats such as unpushed local commits (push-on-demand), awaiting deployment/release, and round-level verification disclaimers belong in the current snapshot's `--progress` only and must not create `--next` items or Todos.
 
 ### Fixed

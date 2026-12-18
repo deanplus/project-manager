@@ -909,6 +909,7 @@ export function runMcpStdio(options: McpStdioOptions = {}): Promise<void> {
   return new Promise((resolveDone) => {
     let buffer: Buffer = Buffer.alloc(0);
     let discarding = false;
+    const decoder = new TextDecoder("utf-8", { fatal: true });
 
     const writeResponse = (response: unknown) => {
       output.write(`${JSON.stringify(response)}\n`);
@@ -919,10 +920,10 @@ export function runMcpStdio(options: McpStdioOptions = {}): Promise<void> {
         lineBuffer.length > 0 && lineBuffer[lineBuffer.length - 1] === 0x0d
           ? lineBuffer.subarray(0, -1)
           : lineBuffer;
-      const text = stripped.toString("utf8").trim();
-      if (!text) return;
       let parsed: unknown;
       try {
+        const text = decoder.decode(stripped).trim();
+        if (!text) return;
         parsed = JSON.parse(text) as unknown;
       } catch {
         writeResponse(errorResponse(null, -32700, "Parse error"));
