@@ -454,3 +454,15 @@ migration 6 增加可空列，不做推断回填。portable v5 要求三个元�
 升级持久账本前先备份；检出目录需 `pnpm build`，并在写入元数据前重启仪表板与所有 writer。旧构建可以打开已升级数据库，但导出会丢掉元数据——那种导出不能当完整备份。本文档不表示已部署该变更。
 
 **已知限制 L3：** refs 格式快照不保存原始 Todo 标题，`history.nextTodos` 会解析为编辑后的文案；legacy `nextSteps` 仍保留原字符串。改名后，用旧文案做固定 UID 的领域文本重试会失败；用当前文案可能返回已存快照且 `inserted: false`。两条路径都不改数据。CLI 写入不传固定 UID；`--external-ref` 重放不受影响。稳定重试请优先用 UID 引用。
+
+## 只读防呆、`pmgr migrate` 与本地 stdio MCP（`pmgr mcp`）
+
+只读 CLI 命令（`next`、`current`、`todos`、`projects`、`list`、`history`、`at`、`export`）现在以 SQLite 只读模式打开磁盘数据库（`readonly: true, fileMustExist: true`），不会在文件不存在时静默新建空库，也不会触发 schema 写入迁移。若目标库不存在、为空文件（0 字节）或版本低于 6，会直接报错并打印解析后的绝对路径与来源（`PMGR_DB_PATH` 或默认 `$HOME`）。旧版账本可通过 `pmgr migrate [--json]` 原地升级，无需写入业务记录。
+
+支持本地 stdio MCP 的桌面客户端（例如 macOS Gemini App 的「自定义 > 关联应用 > + 自定义 > 本地 MCP」）可直接通过绝对路径启动：
+
+```sh
+/absolute/path/to/node /absolute/path/to/project-mgr/dist/cli.js mcp --stdio
+```
+
+请在客户端环境变量中显式配置 `PMGR_DB_PATH`，避免因沙箱重定向 `$HOME` 读错账本。默认情况下，目标库不存在或需要迁移时 `pmgr mcp` 会直接拒绝启动；仅在有意初始化新测试库时传 `--init`。14 个 MCP 工具与 CLI 共享同一套领域校验和 SQLite 事务实现，其中 `add_status` 强制显式传入 `status` 并返回 `{ entry, inserted }`。

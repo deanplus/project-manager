@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import Database from "better-sqlite3";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, resolve } from "node:path";
 import {
@@ -86,37 +86,154 @@ ALTER TABLE projects ADD COLUMN description TEXT;
 ALTER TABLE projects ADD COLUMN notes TEXT;
 `;
 
-export function databasePath(): string {
-  return (
-    process.env.PMGR_DB_PATH ||
-    resolve(homedir(), ".local", "share", "project-mgr", "project-mgr.sqlite")
-  );
+export const CURRENT_SCHEMA_VERSION = 6;
+export type OpenLedgerOptions = {
+  readonly?: boolean;
+  mustExist?: boolean;
+  allowMigrate?: boolean;
+  timeout?: number;
+};
+export type CurrentStatusEntry = StatusEntry & { openWork: OpenWorkItem[] };
+export type ConvertNextStepsInput = {
+  entry?: string;
+  index?: number;
+  project?: string;
+  all?: boolean;
+};
+
+function resolveDatabaseTarget(path?: string): {
+  targetPath: string;
+  source: string;
+} {
+  if (path !== undefined) {
+    if (!path.trim())
+      throw new ValidationError("database path must be a non-empty string");
+    return {
+      targetPath: path === ":memory:" ? path : resolve(path),
+      source: "explicit path",
+    };
+  }
+  if (process.env.PMGR_DB_PATH !== undefined) {
+    if (!process.env.PMGR_DB_PATH.trim())
+      throw new ValidationError("PMGR_DB_PATH must be a non-empty string");
+    const envPath = process.env.PMGR_DB_PATH;
+    return {
+      targetPath: envPath === ":memory:" ? envPath : resolve(envPath),
+      source: "PMGR_DB_PATH",
+    };
+  }
+  return {
+    targetPath: resolve(
+      homedir(),
+      ".local",
+      "share",
+      "project-mgr",
+      "project-mgr.sqlite",
+    ),
+    source: "default $HOME path",
+  };
 }
 
-export function openLedger(path = databasePath()): Ledger {
-  if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
-  const db = new Database(path);
-  db.pragma("foreign_keys = ON");
-  db.exec(
-    "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY)",
-  );
-  db.transaction(() => {
-    if (
-      !db.prepare("SELECT 1 FROM schema_migrations WHERE version = 1").get()
-    ) {
-      db.exec(migration1);
-      db.prepare("INSERT INTO schema_migrations(version) VALUES (1)").run();
+export function databasePath(): string {
+  return resolveDatabaseTarget().targetPath;
+}
+
+function existingTables(db: Ledger): Set<string> {
+  const rows = db
+    .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+    .all() as { name: string }[];
+  return new Set(rows.map((row) => row.name));
+}
+
+function requiredTablesForVersion(maxVersion: number): string[] {
+  const tables = ["schema_migrations", "projects", "status_entries"];
+  if (maxVersion >= 3) tables.push("completion_events");
+  if (maxVersion >= 4) tables.push("todos");
+  return tables;
+}
+
+function readMigrationVersions(db: Ledger, tables: Set<string>): number[] {
+  if (!tables.has("schema_migrations")) return [];
+  const rows = db
+    .prepare("SELECT version FROM schema_migrations ORDER BY version ASC")
+    .all() as { version: number }[];
+  return rows.map((row) => row.version);
+}
+
+function assertSchemaState(
+  db: Ledger,
+  targetPath: string,
+  mode: "ready" | "pre-migrate",
+): void {
+  const tables = existingTables(db);
+  const versions = readMigrationVersions(db, tables);
+  if (versions.length === 0) {
+    throw new Error(
+      `Ledger database at ${targetPath} is not a valid project-mgr ledger (missing schema_migrations).`,
+    );
+  }
+  const maxVersion = versions[versions.length - 1];
+  if (maxVersion > CURRENT_SCHEMA_VERSION) {
+    throw new Error(
+      `Ledger database at ${targetPath} uses newer schema version ${maxVersion} (supported: ${CURRENT_SCHEMA_VERSION}); upgrade project-mgr.`,
+    );
+  }
+  for (let version = 1; version <= maxVersion; version += 1) {
+    if (versions[version - 1] !== version) {
+      throw new Error(
+        `Ledger database at ${targetPath} has incomplete schema_migrations (missing version ${version}).`,
+      );
     }
-    if (
-      !db.prepare("SELECT 1 FROM schema_migrations WHERE version = 2").get()
-    ) {
-      db.exec(migration2);
-      db.prepare("INSERT INTO schema_migrations(version) VALUES (2)").run();
+  }
+  const required = requiredTablesForVersion(maxVersion);
+  const missingTables = required.filter((name) => !tables.has(name));
+  if (missingTables.length > 0) {
+    throw new Error(
+      `Ledger database at ${targetPath} is missing required tables: ${missingTables.join(", ")}.`,
+    );
+  }
+  if (mode === "ready" && maxVersion < CURRENT_SCHEMA_VERSION) {
+    throw new Error(
+      `Ledger database at ${targetPath} is at schema version ${maxVersion} (expected ${CURRENT_SCHEMA_VERSION}); run "pmgr migrate" with write access.`,
+    );
+  }
+}
+
+function assertExistingDatabaseFile(targetPath: string, source: string): void {
+  let stats;
+  try {
+    stats = statSync(targetPath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      throw new Error(
+        `Ledger database not found at ${targetPath} (${source}). Set PMGR_DB_PATH or run a write command to initialize a new ledger.`,
+      );
     }
-    if (
-      !db.prepare("SELECT 1 FROM schema_migrations WHERE version = 3").get()
-    ) {
-      db.exec(`ALTER TABLE status_entries ADD COLUMN uid TEXT;
+    throw error;
+  }
+  if (!stats.isFile()) {
+    throw new Error(
+      `Ledger database path at ${targetPath} (${source}) is not a regular file.`,
+    );
+  }
+  if (stats.size === 0) {
+    throw new Error(
+      `Ledger database at ${targetPath} (${source}) is empty (0 bytes); refusing to open uninitialized file.`,
+    );
+  }
+}
+
+function applyMigrations(db: Ledger): void {
+  if (!db.prepare("SELECT 1 FROM schema_migrations WHERE version = 1").get()) {
+    db.exec(migration1);
+    db.prepare("INSERT INTO schema_migrations(version) VALUES (1)").run();
+  }
+  if (!db.prepare("SELECT 1 FROM schema_migrations WHERE version = 2").get()) {
+    db.exec(migration2);
+    db.prepare("INSERT INTO schema_migrations(version) VALUES (2)").run();
+  }
+  if (!db.prepare("SELECT 1 FROM schema_migrations WHERE version = 3").get()) {
+    db.exec(`ALTER TABLE status_entries ADD COLUMN uid TEXT;
         CREATE UNIQUE INDEX idx_entry_uid ON status_entries(uid);
         CREATE TABLE completion_events (
           id INTEGER PRIMARY KEY,
@@ -130,23 +247,21 @@ export function openLedger(path = databasePath()): Ledger {
           source TEXT NOT NULL
         );
         CREATE INDEX idx_completion_target ON completion_events(target_uid, id DESC);`);
-      for (const row of db.prepare("SELECT id FROM status_entries").all() as {
-        id: number;
-      }[]) {
-        db.prepare("UPDATE status_entries SET uid = ? WHERE id = ?").run(
-          randomUUID(),
-          row.id,
-        );
-      }
-      db.exec(`CREATE TRIGGER require_entry_uid BEFORE INSERT ON status_entries
+    for (const row of db.prepare("SELECT id FROM status_entries").all() as {
+      id: number;
+    }[]) {
+      db.prepare("UPDATE status_entries SET uid = ? WHERE id = ?").run(
+        randomUUID(),
+        row.id,
+      );
+    }
+    db.exec(`CREATE TRIGGER require_entry_uid BEFORE INSERT ON status_entries
         WHEN NEW.uid IS NULL
         BEGIN SELECT RAISE(ABORT, 'entry uid required; upgrade the writer'); END;`);
-      db.prepare("INSERT INTO schema_migrations(version) VALUES (3)").run();
-    }
-    if (
-      !db.prepare("SELECT 1 FROM schema_migrations WHERE version = 4").get()
-    ) {
-      db.exec(`ALTER TABLE status_entries ADD COLUMN next_steps_source_uid TEXT REFERENCES status_entries(uid);
+    db.prepare("INSERT INTO schema_migrations(version) VALUES (3)").run();
+  }
+  if (!db.prepare("SELECT 1 FROM schema_migrations WHERE version = 4").get()) {
+    db.exec(`ALTER TABLE status_entries ADD COLUMN next_steps_source_uid TEXT REFERENCES status_entries(uid);
         CREATE TABLE todos (
         uid TEXT PRIMARY KEY, title TEXT NOT NULL,
         project TEXT REFERENCES projects(slug),
@@ -157,23 +272,74 @@ export function openLedger(path = databasePath()): Ledger {
       );
       CREATE INDEX idx_todos_project ON todos(project);
       INSERT INTO schema_migrations(version) VALUES (4);`);
-    }
-    if (
-      !db.prepare("SELECT 1 FROM schema_migrations WHERE version = 5").get()
-    ) {
-      db.exec(`ALTER TABLE status_entries ADD COLUMN next_todo_uids_json TEXT;
+  }
+  if (!db.prepare("SELECT 1 FROM schema_migrations WHERE version = 5").get()) {
+    db.exec(`ALTER TABLE status_entries ADD COLUMN next_todo_uids_json TEXT;
         INSERT INTO schema_migrations(version) VALUES (5);`);
-    }
-    if (
-      !db.prepare("SELECT 1 FROM schema_migrations WHERE version = 6").get()
-    ) {
-      db.exec(`ALTER TABLE todos ADD COLUMN start_at TEXT DEFAULT NULL;
+  }
+  if (!db.prepare("SELECT 1 FROM schema_migrations WHERE version = 6").get()) {
+    db.exec(`ALTER TABLE todos ADD COLUMN start_at TEXT DEFAULT NULL;
         ALTER TABLE todos ADD COLUMN due_at TEXT DEFAULT NULL;
         ALTER TABLE todos ADD COLUMN content TEXT DEFAULT NULL;
         INSERT INTO schema_migrations(version) VALUES (6);`);
+  }
+}
+
+export function openLedger(
+  path?: string,
+  options: OpenLedgerOptions = {},
+): Ledger {
+  const { targetPath, source } = resolveDatabaseTarget(path);
+  const readonly = options.readonly === true;
+  const mustExist = options.mustExist === true;
+  const allowMigrate = options.allowMigrate ?? !readonly;
+  const dbOptions: Database.Options = {
+    ...(options.timeout !== undefined ? { timeout: options.timeout } : {}),
+  };
+
+  if (targetPath !== ":memory:" && (readonly || mustExist)) {
+    assertExistingDatabaseFile(targetPath, source);
+    dbOptions.fileMustExist = true;
+    if (readonly) dbOptions.readonly = true;
+  } else if (targetPath !== ":memory:") {
+    mkdirSync(dirname(targetPath), { recursive: true });
+  }
+
+  const db = new Database(targetPath, dbOptions);
+  try {
+    if (readonly && targetPath !== ":memory:") {
+      assertSchemaState(db, targetPath, "ready");
+      return db;
     }
-  }).immediate();
-  return db;
+    db.pragma("foreign_keys = ON");
+    if (targetPath !== ":memory:" && !allowMigrate) {
+      assertSchemaState(db, targetPath, "ready");
+      return db;
+    }
+    db.transaction(() => {
+      if (mustExist && targetPath !== ":memory:") {
+        assertSchemaState(db, targetPath, "pre-migrate");
+      } else {
+        const tables = existingTables(db);
+        const versions = readMigrationVersions(db, tables);
+        const maxVersion = versions[versions.length - 1] ?? 0;
+        if (maxVersion > CURRENT_SCHEMA_VERSION) {
+          throw new Error(
+            `Ledger database at ${targetPath} uses newer schema version ${maxVersion} (supported: ${CURRENT_SCHEMA_VERSION}); upgrade project-mgr.`,
+          );
+        }
+        db.exec(
+          "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY)",
+        );
+      }
+      applyMigrations(db);
+      assertSchemaState(db, targetPath, "ready");
+    }).immediate();
+    return db;
+  } catch (error) {
+    db.close();
+    throw error;
+  }
 }
 
 function entryFromRow(row: Record<string, unknown>): StatusEntry {
@@ -269,19 +435,21 @@ export function setProjectMetadata(
   value: unknown,
 ): ProjectMetadata {
   const input = validateProjectMetadataInput(value);
-  return db.transaction(() => {
-    upsertProjectMetadata(db, input);
-    const row = db
-      .prepare("SELECT * FROM projects WHERE slug = ?")
-      .get(input.project) as Record<string, unknown>;
-    return {
-      project: row.slug as string,
-      displayName: row.display_name as string,
-      ...(row.description ? { description: row.description as string } : {}),
-      ...(row.notes ? { notes: row.notes as string } : {}),
-      createdAt: row.created_at as string,
-    };
-  })();
+  return db
+    .transaction(() => {
+      upsertProjectMetadata(db, input);
+      const row = db
+        .prepare("SELECT * FROM projects WHERE slug = ?")
+        .get(input.project) as Record<string, unknown>;
+      return {
+        project: row.slug as string,
+        displayName: row.display_name as string,
+        ...(row.description ? { description: row.description as string } : {}),
+        ...(row.notes ? { notes: row.notes as string } : {}),
+        createdAt: row.created_at as string,
+      };
+    })
+    .immediate();
 }
 
 export function listProjects(
@@ -289,11 +457,12 @@ export function listProjects(
   options: { query?: string } = {},
 ): ProjectOverview[] {
   const query = options.query?.trim().toLowerCase();
-  const projects = db
-    .prepare("SELECT * FROM projects ORDER BY slug ASC")
-    .all() as Record<string, unknown>[];
-
-  const latestStatuses = current(db);
+  const { projects, latestStatuses } = db.transaction(() => ({
+    projects: db
+      .prepare("SELECT * FROM projects ORDER BY slug ASC")
+      .all() as Record<string, unknown>[],
+    latestStatuses: current(db),
+  }))();
   const statusMap = new Map<string, StatusEntry>();
   for (const entry of latestStatuses) {
     statusMap.set(entry.project, entry);
@@ -656,29 +825,46 @@ function addValidatedStatus(
 
 export function importStatuses(db: Ledger, values: unknown[]): InsertResult[] {
   const inputs = values.map((value) => validateStatusEntry(value, "import"));
-  return db.transaction(() => {
-    const results = inputs.map((input) => addValidatedStatus(db, input));
-    // Entry-only imports declare no Todos, so every ref is an omitted dependency.
-    const payloadTodos = new Set<string>();
-    for (const result of results)
-      assertSnapshotRefs(
-        db,
-        result.entry.project,
-        result.entry.nextTodoUids,
-        payloadTodos,
-      );
-    return results;
-  })();
+  return db
+    .transaction(() => {
+      const results = inputs.map((input) => addValidatedStatus(db, input));
+      // Entry-only imports declare no Todos, so every ref is an omitted dependency.
+      const payloadTodos = new Set<string>();
+      for (const result of results)
+        assertSnapshotRefs(
+          db,
+          result.entry.project,
+          result.entry.nextTodoUids,
+          payloadTodos,
+        );
+      return results;
+    })
+    .immediate();
 }
 
 export function current(db: Ledger, project?: string): StatusEntry[] {
-  const where = project ? " AND p.slug = ?" : "";
-  const rows = db
-    .prepare(
-      `${select} WHERE e.id IN (SELECT id FROM (SELECT id, ROW_NUMBER() OVER (PARTITION BY project_id ORDER BY occurred_at DESC, id DESC) AS position FROM status_entries) WHERE position = 1)${where} ORDER BY e.occurred_at DESC, e.id DESC`,
-    )
-    .all(...(project ? [project] : [])) as Record<string, unknown>[];
-  return rows.map((row) => annotateEntry(db, entryFromRow(row)));
+  return db.transaction(() => {
+    const where = project ? " AND p.slug = ?" : "";
+    const rows = db
+      .prepare(
+        `${select} WHERE e.id IN (SELECT id FROM (SELECT id, ROW_NUMBER() OVER (PARTITION BY project_id ORDER BY occurred_at DESC, id DESC) AS position FROM status_entries) WHERE position = 1)${where} ORDER BY e.occurred_at DESC, e.id DESC`,
+      )
+      .all(...(project ? [project] : [])) as Record<string, unknown>[];
+    return rows.map((row) => annotateEntry(db, entryFromRow(row)));
+  })();
+}
+
+export function currentWithOpenWork(
+  db: Ledger,
+  project?: string,
+): CurrentStatusEntry[] {
+  return db.transaction(() => {
+    const { groups } = openWorkByProject(db, project);
+    return current(db, project).map((entry) => ({
+      ...entry,
+      openWork: groups.get(entry.project)!,
+    }));
+  })();
 }
 
 /** Per-project open work from one current() and one Todo scan; no cross-project dedupe. */
@@ -686,74 +872,76 @@ export function openWorkByProject(
   db: Ledger,
   project?: string,
 ): { groups: Map<string, OpenWorkItem[]>; unassigned: Todo[] } {
-  const latest = current(db, project);
-  const byProject = new Map<string, Todo[]>();
-  const unassigned: Todo[] = [];
-  for (const todo of listTodos(db, project)) {
-    if (todo.project === null) unassigned.push(todo);
-    else
-      byProject.set(todo.project, [
-        ...(byProject.get(todo.project) ?? []),
-        todo,
-      ]);
-  }
-  const names =
-    project !== undefined
-      ? [project]
-      : [
-          ...latest.map((entry) => entry.project),
-          ...[...byProject.keys()]
-            .filter((name) => !latest.some((entry) => entry.project === name))
-            .sort(),
-        ];
-  const groups = new Map<string, OpenWorkItem[]>();
-  for (const name of names) {
-    const items: OpenWorkItem[] = [];
-    const seen = new Set<string>();
-    const add = (todo: Todo, pinIndex: number | null) => {
-      if (todo.status !== "open" || seen.has(todo.uid)) return;
-      seen.add(todo.uid);
-      items.push({
-        kind: "todo",
-        uid: todo.uid,
-        title: todo.title,
-        project: name,
-        pinned: pinIndex !== null,
-        pinIndex,
-        createdAt: todo.createdAt,
-        entryUid: todo.entryUid,
-        startAt: todo.startAt,
-        dueAt: todo.dueAt,
-        content: todo.content,
-      });
-    };
-    const entry = latest.find((entry) => entry.project === name);
-    if (entry?.nextTodoUids !== undefined) {
-      entry.nextTodoUids.forEach((uid, index) => {
-        const todo = todoByUid(db, uid);
-        if (todo) add(todo, index);
-      });
-    } else if (entry) {
-      const source = legacySource(db, entry);
-      source.nextSteps.forEach((title, index) => {
-        const todo = stepTodo(db, source.uid, index);
-        if (todo) add(todo, index);
-        else
-          items.push({
-            kind: "legacy-step",
-            project: name,
-            entryUid: source.uid,
-            stepIndex: index,
-            title,
-            pinned: true,
-            pinIndex: index,
-          });
-      });
+  return db.transaction(() => {
+    const latest = current(db, project);
+    const byProject = new Map<string, Todo[]>();
+    const unassigned: Todo[] = [];
+    for (const todo of listTodos(db, project)) {
+      if (todo.project === null) unassigned.push(todo);
+      else
+        byProject.set(todo.project, [
+          ...(byProject.get(todo.project) ?? []),
+          todo,
+        ]);
     }
-    for (const todo of byProject.get(name) ?? []) add(todo, null);
-    groups.set(name, items);
-  }
-  return { groups, unassigned };
+    const names =
+      project !== undefined
+        ? [project]
+        : [
+            ...latest.map((entry) => entry.project),
+            ...[...byProject.keys()]
+              .filter((name) => !latest.some((entry) => entry.project === name))
+              .sort(),
+          ];
+    const groups = new Map<string, OpenWorkItem[]>();
+    for (const name of names) {
+      const items: OpenWorkItem[] = [];
+      const seen = new Set<string>();
+      const add = (todo: Todo, pinIndex: number | null) => {
+        if (todo.status !== "open" || seen.has(todo.uid)) return;
+        seen.add(todo.uid);
+        items.push({
+          kind: "todo",
+          uid: todo.uid,
+          title: todo.title,
+          project: name,
+          pinned: pinIndex !== null,
+          pinIndex,
+          createdAt: todo.createdAt,
+          entryUid: todo.entryUid,
+          startAt: todo.startAt,
+          dueAt: todo.dueAt,
+          content: todo.content,
+        });
+      };
+      const entry = latest.find((entry) => entry.project === name);
+      if (entry?.nextTodoUids !== undefined) {
+        entry.nextTodoUids.forEach((uid, index) => {
+          const todo = todoByUid(db, uid);
+          if (todo) add(todo, index);
+        });
+      } else if (entry) {
+        const source = legacySource(db, entry);
+        source.nextSteps.forEach((title, index) => {
+          const todo = stepTodo(db, source.uid, index);
+          if (todo) add(todo, index);
+          else
+            items.push({
+              kind: "legacy-step",
+              project: name,
+              entryUid: source.uid,
+              stepIndex: index,
+              title,
+              pinned: true,
+              pinIndex: index,
+            });
+        });
+      }
+      for (const todo of byProject.get(name) ?? []) add(todo, null);
+      groups.set(name, items);
+    }
+    return { groups, unassigned };
+  })();
 }
 
 export function openWork(db: Ledger, project?: string): OpenWorkItem[] {
@@ -793,28 +981,30 @@ export function history(
   project?: string,
   options: HistoryOptions = {},
 ): StatusEntry[] {
-  const clauses: string[] = [];
-  const params: unknown[] = [];
-  if (project) {
-    clauses.push("p.slug = ?");
-    params.push(project);
-  }
-  if (options.since) {
-    clauses.push("e.occurred_at >= ?");
-    params.push(options.since);
-  }
-  if (options.until) {
-    clauses.push("e.occurred_at <= ?");
-    params.push(options.until);
-  }
-  const limit = options.limit ?? 100;
-  const offset = options.offset ?? 0;
-  const rows = db
-    .prepare(
-      `${select}${clauses.length ? ` WHERE ${clauses.join(" AND ")}` : ""} ORDER BY e.occurred_at DESC, e.id DESC LIMIT ? OFFSET ?`,
-    )
-    .all(...params, limit, offset) as Record<string, unknown>[];
-  return rows.map((row) => annotateEntry(db, entryFromRow(row)));
+  return db.transaction(() => {
+    const clauses: string[] = [];
+    const params: unknown[] = [];
+    if (project) {
+      clauses.push("p.slug = ?");
+      params.push(project);
+    }
+    if (options.since) {
+      clauses.push("e.occurred_at >= ?");
+      params.push(options.since);
+    }
+    if (options.until) {
+      clauses.push("e.occurred_at <= ?");
+      params.push(options.until);
+    }
+    const limit = options.limit ?? 100;
+    const offset = options.offset ?? 0;
+    const rows = db
+      .prepare(
+        `${select}${clauses.length ? ` WHERE ${clauses.join(" AND ")}` : ""} ORDER BY e.occurred_at DESC, e.id DESC LIMIT ? OFFSET ?`,
+      )
+      .all(...params, limit, offset) as Record<string, unknown>[];
+    return rows.map((row) => annotateEntry(db, entryFromRow(row)));
+  })();
 }
 
 export function at(
@@ -883,10 +1073,12 @@ function latestCompletion(
 }
 
 export function getEntry(db: Ledger, ref: string): StatusEntry | undefined {
-  const entry = /^\d+$/.test(ref)
-    ? one(db, `${select} WHERE e.id = ?`, ref)
-    : one(db, `${select} WHERE e.uid = ?`, ref);
-  return entry && annotateEntry(db, entry);
+  return db.transaction(() => {
+    const entry = /^\d+$/.test(ref)
+      ? one(db, `${select} WHERE e.id = ?`, ref)
+      : one(db, `${select} WHERE e.uid = ?`, ref);
+    return entry && annotateEntry(db, entry);
+  })();
 }
 
 function annotateEntry(db: Ledger, entry: StatusEntry): StatusEntry {
@@ -1331,38 +1523,40 @@ export function listTodos(
   project?: string,
   options: { status?: Todo["status"] } = {},
 ): Todo[] {
-  const clauses: string[] = [];
-  const params: unknown[] = [];
-  if (project) {
-    clauses.push("project = ?");
-    params.push(project);
-  }
-  if (options.status !== undefined) {
-    if (!["open", "completed", "cancelled"].includes(options.status))
-      throw new ValidationError("invalid todo status");
-    clauses.push("status = ?");
-    params.push(options.status);
-  }
-  const rows = db
-    .prepare(
-      todoSelect +
-        (clauses.length ? ` WHERE ${clauses.join(" AND ")}` : "") +
-        " ORDER BY created_at, uid",
-    )
-    .all(...params) as Todo[];
-  const pins =
-    options.status === "open" && project
-      ? current(db, project)[0]?.nextTodoUids
-      : undefined;
-  if (pins?.length) {
-    const rank = new Map(pins.map((uid, index) => [uid, index]));
-    rows.sort((left, right) => {
-      const leftRank = rank.get(left.uid) ?? pins.length;
-      const rightRank = rank.get(right.uid) ?? pins.length;
-      return leftRank - rightRank;
-    });
-  }
-  return rows;
+  return db.transaction(() => {
+    const clauses: string[] = [];
+    const params: unknown[] = [];
+    if (project) {
+      clauses.push("project = ?");
+      params.push(project);
+    }
+    if (options.status !== undefined) {
+      if (!["open", "completed", "cancelled"].includes(options.status))
+        throw new ValidationError("invalid todo status");
+      clauses.push("status = ?");
+      params.push(options.status);
+    }
+    const rows = db
+      .prepare(
+        todoSelect +
+          (clauses.length ? ` WHERE ${clauses.join(" AND ")}` : "") +
+          " ORDER BY created_at, uid",
+      )
+      .all(...params) as Todo[];
+    const pins =
+      options.status === "open" && project
+        ? current(db, project)[0]?.nextTodoUids
+        : undefined;
+    if (pins?.length) {
+      const rank = new Map(pins.map((uid, index) => [uid, index]));
+      rows.sort((left, right) => {
+        const leftRank = rank.get(left.uid) ?? pins.length;
+        const rightRank = rank.get(right.uid) ?? pins.length;
+        return leftRank - rightRank;
+      });
+    }
+    return rows;
+  })();
 }
 function insertTodo(db: Ledger, todo: Todo): Todo {
   db.prepare(
@@ -1444,32 +1638,38 @@ export function createTodo(db: Ledger, value: unknown): Todo {
     content: todoContent(input.content),
   };
   assertTodoSchedule(metadata);
-  let project: string | null = null;
-  let entryUid: string | null = null;
-  if (input.project != null) {
-    project = validateProjectMetadataInput({ project: input.project }).project;
-    if (!db.prepare("SELECT 1 FROM projects WHERE slug = ?").get(project))
-      throw new ValidationError("project not found");
-  }
-  if (input.entryUid != null) {
-    const entry = getEntry(db, validateUid(input.entryUid));
-    if (!entry) throw new ValidationError("entry not found");
-    if (project && project !== entry.project)
-      throw new ValidationError("source project mismatch");
-    project = entry.project;
-    entryUid = entry.uid;
-  }
-  return insertTodo(db, {
-    uid: randomUUID(),
-    title,
-    ...metadata,
-    project,
-    entryUid,
-    stepIndex: null,
-    status: "open",
-    createdAt: new Date().toISOString(),
-    completedAt: null,
-  });
+  return db
+    .transaction(() => {
+      let project: string | null = null;
+      let entryUid: string | null = null;
+      if (input.project != null) {
+        project = validateProjectMetadataInput({
+          project: input.project,
+        }).project;
+        if (!db.prepare("SELECT 1 FROM projects WHERE slug = ?").get(project))
+          throw new ValidationError("project not found");
+      }
+      if (input.entryUid != null) {
+        const entry = getEntry(db, validateUid(input.entryUid));
+        if (!entry) throw new ValidationError("entry not found");
+        if (project && project !== entry.project)
+          throw new ValidationError("source project mismatch");
+        project = entry.project;
+        entryUid = entry.uid;
+      }
+      return insertTodo(db, {
+        uid: randomUUID(),
+        title,
+        ...metadata,
+        project,
+        entryUid,
+        stepIndex: null,
+        status: "open",
+        createdAt: new Date().toISOString(),
+        completedAt: null,
+      });
+    })
+    .immediate();
 }
 export function convertNextStep(db: Ledger, ref: string, index: number): Todo {
   return db
@@ -1500,6 +1700,32 @@ export function convertNextStep(db: Ledger, ref: string, index: number): Todo {
         startAt: null,
         dueAt: null,
         content: null,
+      });
+    })
+    .immediate();
+}
+export function convertNextSteps(
+  db: Ledger,
+  input: ConvertNextStepsInput,
+): Todo[] {
+  const hasEntry = input.entry !== undefined;
+  const hasProject = input.project !== undefined;
+  const hasAll = input.all === true;
+  if (Number(hasEntry) + Number(hasProject) + Number(hasAll) !== 1)
+    throw new ValidationError("use exactly one of entry, project, or all");
+  if (hasEntry !== (input.index !== undefined))
+    throw new ValidationError("entry requires index; index requires entry");
+  return db
+    .transaction(() => {
+      if (hasEntry) return [convertNextStep(db, input.entry!, input.index!)];
+      return current(db, input.project).flatMap((entry) => {
+        if (entry.nextTodoUids !== undefined) return [];
+        const source = entry.nextStepsSourceUid
+          ? getEntry(db, entry.nextStepsSourceUid)!
+          : entry;
+        return source.nextSteps.map((_, index) =>
+          convertNextStep(db, source.uid, index),
+        );
       });
     })
     .immediate();

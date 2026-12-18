@@ -2,9 +2,20 @@
 
 ## Unreleased
 
+### Added
+
+- Add local stdio MCP server (`pmgr mcp [--stdio] [--init]`, `src/mcp.ts`) with zero new runtime dependencies, exposing 14 domain-backed tools (`list_projects`, `get_current`, `list_open_work`, `list_todos`, `get_history`, `get_status_at`, `get_entry`, `set_project`, `add_status`, `create_todo`, `update_todo`, `convert_next_step`, `complete_entry`, `revoke_completion`), full MCP lifecycle/request-ID/batch validation, accurate tool annotations (`readOnlyHint`/`destructiveHint`/`idempotentHint`), explicit required `status` and `{ entry, inserted }` response on `add_status`, and fail-closed DB startup guards.
+- Add `pmgr migrate [--json]` to apply pending schema migrations to an existing ledger without creating business records.
+- Export `CURRENT_SCHEMA_VERSION`, `currentWithOpenWork`, `convertNextSteps`, and MCP helpers from `src/index.ts`.
+
 ### Changed
 
+- Read-only CLI commands (`next`, `current`, `todos`, `projects`, `list`, `history`, `at`, `export`) now open file-backed ledgers in SQLite read-only mode (`readonly: true, fileMustExist: true`) and fail explicitly with resolved path and source on missing, empty (0-byte), corrupted, unmigrated (< 6), or newer (> 6) databases instead of silently initializing an empty ledger. `:memory:` remains supported.
 - Clarify and emphasize in `skills/project-mgr/SKILL.md`, `README.md`, and `README_CN.md` that status caveats such as unpushed local commits (push-on-demand), awaiting deployment/release, and round-level verification disclaimers belong in the current snapshot's `--progress` only and must not create `--next` items or Todos.
+
+### Fixed
+
+- Upgrade `setProjectMetadata`, `importStatuses`, and `createTodo` to `BEGIN IMMEDIATE` write transactions and wrap composite reads (`current`, `currentWithOpenWork`, `openWorkByProject`, `listProjects`, `listTodos`, `history`, `getEntry`) in SQLite read transactions to prevent multi-process lock-upgrade errors and cross-query snapshot races.
 
 ## 0.5.3 - 2026-11-04
 

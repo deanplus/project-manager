@@ -4,15 +4,15 @@ import { basename } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
   addStatus,
+  CURRENT_SCHEMA_VERSION,
   createTodo,
-  convertNextStep,
-  getEntry,
+  convertNextSteps,
+  currentWithOpenWork,
+  databasePath,
   openWork,
-  openWorkByProject,
   listTodos,
   updateTodo,
   at,
-  current,
   history,
   importLedger,
   exportLedger,
@@ -25,6 +25,7 @@ import {
   type ProjectStatus,
   setProjectMetadata,
   startServer,
+  runMcpStdio,
   ValidationError,
 } from "./index.js";
 
@@ -42,6 +43,8 @@ const booleanFlags = new Set([
   "version",
   "replace-next",
   "all",
+  "stdio",
+  "init",
 ]);
 const repeats = new Set([
   "next",
@@ -168,6 +171,8 @@ const allowedFlags = new Map<string, ReadonlySet<string>>([
   ],
   ["at", new Set(["project", "at", "json"])],
   ["export", new Set(["project", "format"])],
+  ["migrate", new Set(["json"])],
+  ["mcp", new Set(["stdio", "init"])],
   ["serve", new Set(["port", "host", "open", "no-open", "json"])],
 ]);
 
@@ -224,11 +229,27 @@ const commandHelp: Record<string, [string, string]> = {
     "Export a portable ledger",
     "[--project <name>] [--format json|jsonl]",
   ],
+  migrate: [
+    "Apply pending schema migrations to an existing ledger",
+    "[--json]",
+  ],
+  mcp: ["Start the stdio MCP server", "[--stdio] [--init]"],
   serve: [
     "Start the local web dashboard",
     "[--port <number>] [--host <address>] [--no-open] [--json]",
   ],
 };
+
+const readOnlyActions = new Set([
+  "next",
+  "current",
+  "todos",
+  "projects",
+  "list",
+  "history",
+  "at",
+  "export",
+]);
 
 function help(action?: string): string {
   if (action) {
@@ -281,7 +302,7 @@ function validateInvocation(command: string[], flags: Flags): string {
     typeof action === "string" ? allowedFlags.get(action) : undefined;
   if (typeof action !== "string" || !allowed)
     throw new ValidationError(
-      "usage: pmgr <add|next|todo-add|todos|todo-update|todo-convert|complete|revoke-completion|import|current|projects|list|set-project|history|at|export|serve> (or: pmgr status <action>)",
+      "usage: pmgr <add|next|todo-add|todos|todo-update|todo-convert|complete|revoke-completion|import|current|projects|list|set-project|history|at|export|migrate|mcp|serve> (or: pmgr status <action>)",
     );
   const positional = command.slice(statusCommand ? 2 : 1);
   if (action === "import") {
@@ -432,7 +453,16 @@ export function run(
     return;
   }
   const action = validateInvocation(command, flags);
-  const db = openLedger();
+  const db = readOnlyActions.has(action)
+    ? openLedger(undefined, { readonly: true })
+    : action === "migrate"
+      ? openLedger(undefined, { mustExist: true, allowMigrate: true })
+      : action === "mcp"
+        ? openLedger(undefined, {
+            mustExist: flags.init !== true,
+            allowMigrate: flags.init === true,
+          })
+        : openLedger();
   const json = flags.json === true;
   try {
     switch (action) {
@@ -455,34 +485,14 @@ export function run(
       case "todo-convert": {
         const ref = stringFlag(flags, "entry");
         const project = stringFlag(flags, "project");
-        if (
-          Number(ref !== undefined) +
-            Number(project !== undefined) +
-            Number(flags.all === true) !==
-          1
-        )
-          throw new ValidationError(
-            "use exactly one of --entry, --project, or --all",
-          );
-        if ((ref === undefined) !== (flags.index === undefined))
-          throw new ValidationError(
-            "--entry requires --index; --index requires --entry",
-          );
-        const todos = db
-          .transaction(() => {
-            if (ref !== undefined)
-              return [convertNextStep(db, ref, numberFlag(flags, "index", 0))];
-            return current(db, project).flatMap((entry) => {
-              if (entry.nextTodoUids !== undefined) return [];
-              const source = entry.nextStepsSourceUid
-                ? getEntry(db, entry.nextStepsSourceUid)!
-                : entry;
-              return source.nextSteps.map((_, index) =>
-                convertNextStep(db, source.uid, index),
-              );
-            });
-          })
-          .immediate();
+        const index =
+          flags.index !== undefined ? numberFlag(flags, "index", 0) : undefined;
+        const todos = convertNextSteps(db, {
+          entry: ref,
+          index,
+          project,
+          all: flags.all === true,
+        });
         if (json) output(todos, true, write);
         else
           write(
@@ -633,16 +643,7 @@ export function run(
         break;
       case "current": {
         const project = stringFlag(flags, "project");
-        // One open-work scan for all projects, grouped per project.
-        const { groups } = openWorkByProject(db, project);
-        output(
-          current(db, project).map((entry) => ({
-            ...entry,
-            openWork: groups.get(entry.project)!,
-          })),
-          json,
-          write,
-        );
+        output(currentWithOpenWork(db, project), json, write);
         break;
       }
       case "projects":
@@ -728,6 +729,29 @@ export function run(
         break;
       }
 
+      case "migrate": {
+        const dbPath = databasePath();
+        if (json)
+          output(
+            { dbPath, schemaVersion: CURRENT_SCHEMA_VERSION },
+            true,
+            write,
+          );
+        else
+          write(
+            `Ledger at ${dbPath} is at schema version ${CURRENT_SCHEMA_VERSION}.\n`,
+          );
+        break;
+      }
+
+      case "mcp": {
+        return runMcpStdio({
+          db,
+          dbPath: databasePath(),
+          closeDbOnExit: true,
+        });
+      }
+
       case "serve": {
         const port =
           flags.port !== undefined
@@ -748,7 +772,7 @@ export function run(
       }
     }
   } finally {
-    if (action !== "serve") {
+    if (action !== "serve" && action !== "mcp") {
       db.close();
     }
   }

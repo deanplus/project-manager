@@ -17,7 +17,7 @@ Completion links and version-2 exports require project-mgr 0.3.0 or later. This 
 
 - Read `PMGR_DB_PATH` before operating. If unset, the CLI uses `~/.local/share/project-mgr/project-mgr.sqlite`.
 - For exploratory or test work, set `PMGR_DB_PATH` to a dedicated absolute SQLite path for every command. Do not use `:memory:` when more than one CLI invocation must share data.
-- The database file and its parent directory must be accessible with the permissions SQLite needs for journal files and writes. Even query commands open the ledger and may initialize or migrate it; do not assume they are filesystem-read-only.
+- Read-only CLI commands (`next`, `current`, `todos`, `projects`, `list`, `history`, `at`, `export`) open file-backed databases in SQLite read-only mode (`readonly: true, fileMustExist: true`) without creating files or running migrations. If the target database is missing, empty (0 bytes), or at an older schema version (< 6), they fail explicitly with the resolved path and source (`PMGR_DB_PATH` vs default `$HOME`). Run `pmgr migrate` with write access to upgrade an existing older ledger without adding business records. Write commands still require write access to the database file and its parent directory.
 - On a permission or read-only database error, report the command, resolved database path, and error without exposing credentials. Use the environment's approved permission mechanism when available; otherwise report the blocked operation. Do not reinstall the CLI, change permissions, or silently switch to another database to work around the error. Change the ledger location only when the user requests it.
 - Query before writing. `add` appends a snapshot; it does not edit the previous one. Read back the affected state after writing and report success only when verified. If a write's outcome is uncertain, query before retrying to avoid duplicates.
 - Set `--source agent` for agent-authored updates. Use `--external-ref` only when a stable idempotency key is available.
@@ -222,3 +222,18 @@ Raw `nextSteps`, `nextTodoUids`, and `nextTodos` retain their existing meaning.
 `history`, `at`, and `getEntry` do not gain `openWork`; `at` does not resolve
 live Todo status. Project current state still comes from the latest snapshot.
 Export emits version 5 whenever Todos are present, including null metadata; without Todos, existing version 2/3/4 selection remains. Import/export never carries, reuses, or closes work.
+
+## Local stdio MCP server (`pmgr mcp`)
+
+For sandboxed desktop clients that support local stdio MCP (such as macOS Gemini App: **Custom > Connected Apps > + Custom > Local MCP**), launch `pmgr mcp --stdio` using explicit absolute paths so it does not depend on shell `PATH` or a redirected `$HOME`:
+
+- **Command**: absolute path to Node.js 22+ (for example `/Users/<user>/.nvm/versions/node/v22.23.1/bin/node`)
+- **Args**: `["/absolute/path/to/project-mgr/dist/cli.js", "mcp", "--stdio"]`
+- **Env**: `PMGR_DB_PATH=/absolute/path/to/project-mgr.sqlite`
+
+`pmgr mcp` fails closed when the target database is missing, empty, or not at schema version 6 (pass `--init` only when intentionally initializing a brand-new ledger; run `pmgr migrate` to upgrade an existing older ledger). Startup diagnostics go to `stderr`; `stdout` is strictly reserved for JSON-RPC 2.0 frames.
+
+MCP tools (`list_projects`, `get_current`, `list_open_work`, `list_todos`, `get_history`, `get_status_at`, `get_entry`, `set_project`, `add_status`, `create_todo`, `update_todo`, `convert_next_step`, `complete_entry`, `revoke_completion`) share the same domain rules as the CLI, with two key safeguards:
+
+- `add_status` requires an explicit valid `status` (never defaults to `completed`), defaults `nextMode` to `"carry"` and `source` to `"agent"`, omits `description`/`notes` (`set_project` owns metadata), and returns `{ entry, inserted }`. When `externalRef` replays an existing entry, `inserted` is `false` and new `doneTodoUids`/`cancelTodoUids` are not applied; never reuse an `externalRef` across distinct updates.
+- On an uncertain write outcome (`create_todo`, `add_status` without `externalRef`, or `revoke_completion`), do not blindly retry: read back `get_current`, `list_todos` / `list_open_work`, and complete paged `get_history` using the same conservative recovery rules as the CLI.

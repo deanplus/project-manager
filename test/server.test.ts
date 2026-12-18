@@ -246,12 +246,18 @@ test("startServer initializes HTTP server, closes clean, and handles 500 error b
 
   // Test 500 error catch block in createServer handler for Error and non-Error
   const brokenDbError = {
+    transaction<T>(fn: () => T) {
+      return fn;
+    },
     prepare() {
       throw new Error("Simulated DB Failure");
     },
   } as unknown as ReturnType<typeof openLedger>;
 
   const brokenDbString = {
+    transaction<T>(fn: () => T) {
+      return fn;
+    },
     prepare() {
       throw "String Exception";
     },

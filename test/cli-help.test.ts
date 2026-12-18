@@ -36,6 +36,8 @@ test("help and version do not open the ledger; aliases and command help work", (
       "history",
       "at",
       "export",
+      "migrate",
+      "mcp",
       "serve",
     ]) {
       const output = execute([action, "--help"]);

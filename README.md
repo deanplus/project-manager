@@ -523,3 +523,15 @@ Renaming is lossy; `history.nextTodos` shows current wording, while legacy
 old title fails; matching the edited title can return the stored snapshot with
 `inserted: false`. Neither writes data. CLI writes use no fixed UID and
 `--external-ref` replays remain unchanged. Use UID references for stable retries.
+
+## Read-only guard, `pmgr migrate`, and stdio MCP (`pmgr mcp`)
+
+Read-only CLI commands (`next`, `current`, `todos`, `projects`, `list`, `history`, `at`, `export`) open file-backed databases in SQLite read-only mode (`readonly: true, fileMustExist: true`) without creating missing files or running migrations. If the database does not exist, is empty (0 bytes), or is at an older schema version (< 6), the command fails explicitly with the resolved path and source (`PMGR_DB_PATH` vs default `$HOME`). Use `pmgr migrate [--json]` to upgrade an existing older ledger in place without adding business records.
+
+For MCP clients that run local stdio servers (such as macOS Gemini App Local MCP), run:
+
+```sh
+/absolute/path/to/node /absolute/path/to/project-mgr/dist/cli.js mcp --stdio
+```
+
+Set `PMGR_DB_PATH` explicitly in the MCP client environment so redirected `$HOME` directories cannot select the wrong ledger. By default `pmgr mcp` fails closed if the database file does not exist or needs migration; pass `--init` only when creating a new test ledger. All 14 MCP tools reuse the same domain and SQLite transaction logic as the CLI, with `add_status` requiring explicit `status` and returning `{ entry, inserted }`.
