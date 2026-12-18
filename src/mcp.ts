@@ -785,13 +785,11 @@ function handleSingleMessage(
   }
 
   if (method === "tools/list") {
-    if (raw.params !== undefined) {
-      if (!isPlainObject(raw.params)) {
-        return errorResponse(requestId, -32602, "Invalid params");
-      }
-      if (raw.params.cursor !== undefined) {
-        return errorResponse(requestId, -32602, "Invalid cursor");
-      }
+    if (
+      raw.params !== undefined &&
+      (raw.params as Record<string, unknown>).cursor !== undefined
+    ) {
+      return errorResponse(requestId, -32602, "Invalid cursor");
     }
     return { jsonrpc: "2.0", id: requestId!, result: { tools } };
   }

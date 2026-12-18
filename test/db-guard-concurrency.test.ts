@@ -245,6 +245,29 @@ test("openLedger validates file type, 0-byte files, permissions, schema gaps, co
       /incomplete schema_migrations \(missing version 2\)/,
     );
 
+    // Invalid (< 1) and duplicate schema_migrations versions
+    const invalidVer = join(dir, "invalid-ver.sqlite");
+    const rawInvalidVer = new Database(invalidVer);
+    rawInvalidVer.exec(
+      "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY); INSERT INTO schema_migrations VALUES (0);",
+    );
+    rawInvalidVer.close();
+    assert.throws(
+      () => openLedger(invalidVer, { readonly: true }),
+      /invalid schema_migrations versions/,
+    );
+
+    const dupVer = join(dir, "dup-ver.sqlite");
+    const rawDupVer = new Database(dupVer);
+    rawDupVer.exec(
+      "CREATE TABLE schema_migrations (version INTEGER); INSERT INTO schema_migrations VALUES (1),(1);",
+    );
+    rawDupVer.close();
+    assert.throws(
+      () => openLedger(dupVer, { readonly: true }),
+      /duplicate schema_migrations versions/,
+    );
+
     // Corrupted v6 DB missing required core table (todos dropped)
     const corrupted = join(dir, "corrupted.sqlite");
     const okDb = openLedger(corrupted);
