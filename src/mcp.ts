@@ -21,6 +21,7 @@ import {
 import {
   parseTime,
   statuses,
+  validateProjectMetadataInput,
   ValidationError,
   type ProjectStatus,
   type Source,
@@ -436,6 +437,13 @@ function requiredString(obj: Record<string, unknown>, key: string): string {
   return value;
 }
 
+function optionalProject(args: Record<string, unknown>): string | undefined {
+  const project = optionalString(args, "project");
+  return project === undefined
+    ? undefined
+    : validateProjectMetadataInput({ project }).project;
+}
+
 function optionalStringList(
   obj: Record<string, unknown>,
   key: string,
@@ -478,11 +486,11 @@ const toolHandlers: Record<string, ToolHandler> = {
   },
   get_current(db, args) {
     assertAllowedKeys(args, ["project"]);
-    return currentWithOpenWork(db, optionalString(args, "project"));
+    return currentWithOpenWork(db, optionalProject(args));
   },
   list_open_work(db, args) {
     assertAllowedKeys(args, ["project"]);
-    return openWork(db, optionalString(args, "project"));
+    return openWork(db, optionalProject(args));
   },
   list_todos(db, args) {
     assertAllowedKeys(args, ["project", "status"]);
@@ -491,7 +499,7 @@ const toolHandlers: Record<string, ToolHandler> = {
       throw new ValidationError("status must be open, completed, or cancelled");
     return listTodos(
       db,
-      optionalString(args, "project"),
+      optionalProject(args),
       status === undefined
         ? {}
         : { status: status as "open" | "completed" | "cancelled" },
@@ -501,7 +509,7 @@ const toolHandlers: Record<string, ToolHandler> = {
     assertAllowedKeys(args, ["project", "since", "until", "limit", "offset"]);
     const since = optionalString(args, "since");
     const until = optionalString(args, "until");
-    return history(db, optionalString(args, "project"), {
+    return history(db, optionalProject(args), {
       since: since !== undefined ? parseTime(since, "since") : undefined,
       until: until !== undefined ? parseTime(until, "until") : undefined,
       limit: optionalNonNegativeInt(args, "limit") ?? 100,
@@ -597,7 +605,14 @@ const toolHandlers: Record<string, ToolHandler> = {
       "startAt",
       "dueAt",
     ]);
-    return createTodo(db, args);
+    return createTodo(db, {
+      title: requiredString(args, "title"),
+      project: optionalProject(args),
+      entryUid: optionalString(args, "entryUid"),
+      content: optionalString(args, "content"),
+      startAt: optionalString(args, "startAt"),
+      dueAt: optionalString(args, "dueAt"),
+    });
   },
   update_todo(db, args) {
     assertAllowedKeys(args, [
@@ -619,7 +634,7 @@ const toolHandlers: Record<string, ToolHandler> = {
     return convertNextSteps(db, {
       entry: optionalString(args, "entry"),
       index: optionalNonNegativeInt(args, "index"),
-      project: optionalString(args, "project"),
+      project: optionalProject(args),
       all: optionalBoolean(args, "all"),
     });
   },
@@ -683,7 +698,10 @@ function handleSingleMessage(
   }
   const requestId = hasId ? (id as JsonRpcId) : null;
   if (raw.jsonrpc !== "2.0" || typeof raw.method !== "string") {
-    return hasId ? errorResponse(requestId, -32600, "Invalid Request") : null;
+    return errorResponse(requestId, -32600, "Invalid Request");
+  }
+  if (raw.params !== undefined && !isPlainObject(raw.params)) {
+    return hasId ? errorResponse(requestId, -32602, "Invalid params") : null;
   }
 
   const method = raw.method;
@@ -982,6 +1000,7 @@ export function runMcpStdio(options: McpStdioOptions = {}): Promise<void> {
     /* c8 ignore start -- signal handlers only trigger on real process stdin */
     const onSignal = () => {
       finish();
+      process.stdin.destroy();
     };
     if (input === process.stdin) {
       process.once("SIGINT", onSignal);

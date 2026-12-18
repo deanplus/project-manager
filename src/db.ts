@@ -173,6 +173,13 @@ function assertSchemaState(
     );
   }
   const maxVersion = versions[versions.length - 1];
+  if (
+    versions.some((version) => !Number.isSafeInteger(version) || version < 1)
+  ) {
+    throw new Error(
+      `Ledger database at ${targetPath} has invalid schema_migrations versions.`,
+    );
+  }
   if (maxVersion > CURRENT_SCHEMA_VERSION) {
     throw new Error(
       `Ledger database at ${targetPath} uses newer schema version ${maxVersion} (supported: ${CURRENT_SCHEMA_VERSION}); upgrade project-mgr.`,
@@ -184,6 +191,11 @@ function assertSchemaState(
         `Ledger database at ${targetPath} has incomplete schema_migrations (missing version ${version}).`,
       );
     }
+  }
+  if (versions.length !== maxVersion) {
+    throw new Error(
+      `Ledger database at ${targetPath} has duplicate schema_migrations versions.`,
+    );
   }
   const required = requiredTablesForVersion(maxVersion);
   const missingTables = required.filter((name) => !tables.has(name));
@@ -199,12 +211,17 @@ function assertSchemaState(
   }
 }
 
-function assertExistingDatabaseFile(targetPath: string, source: string): void {
+function checkDatabaseFile(
+  targetPath: string,
+  source: string,
+  mustExist: boolean,
+): boolean {
   let stats;
   try {
     stats = statSync(targetPath);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      if (!mustExist) return false;
       throw new Error(
         `Ledger database not found at ${targetPath} (${source}). Set PMGR_DB_PATH or run a write command to initialize a new ledger.`,
       );
@@ -221,6 +238,7 @@ function assertExistingDatabaseFile(targetPath: string, source: string): void {
       `Ledger database at ${targetPath} (${source}) is empty (0 bytes); refusing to open uninitialized file.`,
     );
   }
+  return true;
 }
 
 function applyMigrations(db: Ledger): void {
@@ -291,43 +309,37 @@ export function openLedger(
 ): Ledger {
   const { targetPath, source } = resolveDatabaseTarget(path);
   const readonly = options.readonly === true;
-  const mustExist = options.mustExist === true;
   const allowMigrate = options.allowMigrate ?? !readonly;
+  const mustExist = readonly || options.mustExist === true || !allowMigrate;
   const dbOptions: Database.Options = {
     ...(options.timeout !== undefined ? { timeout: options.timeout } : {}),
   };
 
-  if (targetPath !== ":memory:" && (readonly || mustExist)) {
-    assertExistingDatabaseFile(targetPath, source);
-    dbOptions.fileMustExist = true;
+  const existingFile =
+    targetPath !== ":memory:" &&
+    checkDatabaseFile(targetPath, source, mustExist);
+  if (targetPath !== ":memory:") {
+    if (existingFile) dbOptions.fileMustExist = true;
+    else mkdirSync(dirname(targetPath), { recursive: true });
     if (readonly) dbOptions.readonly = true;
-  } else if (targetPath !== ":memory:") {
-    mkdirSync(dirname(targetPath), { recursive: true });
   }
 
   const db = new Database(targetPath, dbOptions);
   try {
     if (readonly && targetPath !== ":memory:") {
-      assertSchemaState(db, targetPath, "ready");
+      db.transaction(() => assertSchemaState(db, targetPath, "ready"))();
       return db;
     }
     db.pragma("foreign_keys = ON");
     if (targetPath !== ":memory:" && !allowMigrate) {
-      assertSchemaState(db, targetPath, "ready");
+      db.transaction(() => assertSchemaState(db, targetPath, "ready"))();
       return db;
     }
     db.transaction(() => {
-      if (mustExist && targetPath !== ":memory:") {
+      const tables = existingTables(db);
+      if (existingFile || tables.size > 0) {
         assertSchemaState(db, targetPath, "pre-migrate");
       } else {
-        const tables = existingTables(db);
-        const versions = readMigrationVersions(db, tables);
-        const maxVersion = versions[versions.length - 1] ?? 0;
-        if (maxVersion > CURRENT_SCHEMA_VERSION) {
-          throw new Error(
-            `Ledger database at ${targetPath} uses newer schema version ${maxVersion} (supported: ${CURRENT_SCHEMA_VERSION}); upgrade project-mgr.`,
-          );
-        }
         db.exec(
           "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY)",
         );
@@ -1715,10 +1727,13 @@ export function convertNextSteps(
     throw new ValidationError("use exactly one of entry, project, or all");
   if (hasEntry !== (input.index !== undefined))
     throw new ValidationError("entry requires index; index requires entry");
+  const project = hasProject
+    ? validateProjectMetadataInput({ project: input.project }).project
+    : undefined;
   return db
     .transaction(() => {
       if (hasEntry) return [convertNextStep(db, input.entry!, input.index!)];
-      return current(db, input.project).flatMap((entry) => {
+      return current(db, project).flatMap((entry) => {
         if (entry.nextTodoUids !== undefined) return [];
         const source = entry.nextStepsSourceUid
           ? getEntry(db, entry.nextStepsSourceUid)!

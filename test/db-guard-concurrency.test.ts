@@ -181,6 +181,7 @@ test("openLedger validates file type, 0-byte files, permissions, schema gaps, co
       () => openLedger(emptyFile, { mustExist: true, allowMigrate: false }),
       /empty \(0 bytes\)/,
     );
+    assert.throws(() => openLedger(emptyFile), /empty \(0 bytes\)/);
 
     // Non-ENOENT stat error (EACCES)
     const hiddenFile = join(noAccessDir, "ledger.sqlite");
@@ -208,6 +209,29 @@ test("openLedger validates file type, 0-byte files, permissions, schema gaps, co
       () => openLedger(nonLedger, { mustExist: true, allowMigrate: true }),
       /missing schema_migrations/,
     );
+    assert.throws(() => openLedger(nonLedger), /missing schema_migrations/);
+    const previous = process.env.PMGR_DB_PATH;
+    process.env.PMGR_DB_PATH = nonLedger;
+    try {
+      assert.throws(
+        () => execute(["mcp", "--init"]),
+        /missing schema_migrations/,
+      );
+    } finally {
+      if (previous === undefined) delete process.env.PMGR_DB_PATH;
+      else process.env.PMGR_DB_PATH = previous;
+    }
+    const untouched = new Database(nonLedger, { readonly: true });
+    try {
+      assert.deepEqual(
+        untouched
+          .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+          .all(),
+        [{ name: "foo" }],
+      );
+    } finally {
+      untouched.close();
+    }
 
     // Schema version gap (e.g. [1, 3, 6])
     const gapped = join(dir, "gapped.sqlite");
@@ -316,6 +340,35 @@ test("pmgr migrate upgrades legacy v1 and v5 ledgers without inserting business 
     };
     assert.equal(migratedV5.schemaVersion, 6);
     assert.deepEqual(JSON.parse(execute(["next", "--json"])), []);
+
+    // A failure partway through migration 6 must undo its earlier ALTER.
+    const invalidV5Path = join(dir, "invalid-v5.sqlite");
+    const invalidV5 = new Database(invalidV5Path);
+    invalidV5.exec(v5Sql);
+    invalidV5.exec("ALTER TABLE todos ADD COLUMN due_at TEXT");
+    invalidV5.close();
+    process.env.PMGR_DB_PATH = invalidV5Path;
+    assert.throws(() => execute(["migrate"]), /duplicate column name/);
+    const rolledBack = new Database(invalidV5Path, { readonly: true });
+    try {
+      assert.deepEqual(
+        rolledBack
+          .prepare("SELECT version FROM schema_migrations ORDER BY version")
+          .pluck()
+          .all(),
+        [1, 2, 3, 4, 5],
+      );
+      assert.equal(
+        rolledBack
+          .prepare(
+            "SELECT name FROM pragma_table_info('todos') WHERE name = 'start_at'",
+          )
+          .get(),
+        undefined,
+      );
+    } finally {
+      rolledBack.close();
+    }
 
     // 3. pmgr migrate fails when DB is missing
     process.env.PMGR_DB_PATH = join(dir, "absent.sqlite");

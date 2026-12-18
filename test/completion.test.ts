@@ -362,7 +362,7 @@ test("migration adds identities to legacy snapshots without changing content", (
   addStatus(db, input(2));
   addStatus(db, input(3));
   db.exec(
-    "DROP TRIGGER require_entry_uid; DROP TABLE completion_events; DROP INDEX idx_entry_uid; ALTER TABLE status_entries DROP COLUMN uid; DELETE FROM schema_migrations WHERE version = 3",
+    "DROP TABLE todos; ALTER TABLE status_entries DROP COLUMN next_todo_uids_json; ALTER TABLE status_entries DROP COLUMN next_steps_source_uid; DROP TRIGGER require_entry_uid; DROP TABLE completion_events; DROP INDEX idx_entry_uid; ALTER TABLE status_entries DROP COLUMN uid; DELETE FROM schema_migrations WHERE version >= 3",
   );
   db.close();
   const upgraded = openLedger(path);

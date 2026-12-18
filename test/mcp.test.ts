@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -158,9 +158,13 @@ test("MCP protocol lifecycle, request ID validation, batching rules, and error b
       ).error.code,
       -32600,
     );
-    assert.equal(
+    assert.deepEqual(
       handleMcpPayload(db, { jsonrpc: "1.0", method: "ping" }, session),
-      null,
+      {
+        jsonrpc: "2.0",
+        id: null,
+        error: { code: -32600, message: "Invalid Request" },
+      },
     );
 
     // Invalid initialize params
@@ -223,6 +227,15 @@ test("MCP protocol lifecycle, request ID validation, batching rules, and error b
     );
 
     // Complete handshake
+    assert.equal(
+      handleMcpPayload(
+        db,
+        { jsonrpc: "2.0", method: "notifications/initialized", params: true },
+        session,
+      ),
+      null,
+    );
+    assert.equal(session.stage, "initializing");
     assert.equal(
       handleMcpPayload(
         db,
@@ -596,6 +609,19 @@ test("all 14 MCP tools enforce annotations, validation, domain semantics, and re
       `INSERT INTO status_entries(project_id, status, summary, blockers_json, next_steps_json, decisions_json, tags_json, occurred_at, recorded_at, source, uid, next_todo_uids_json)
        VALUES (?, 'active', 'Legacy snap', '[]', '["Old step 1","Old step 2"]', '[]', '[]', '2026-08-03T09:00:00Z', '2026-08-03T09:00:00Z', 'human', ?, NULL)`,
     ).run(legacyPid, legacyUid);
+    assert.match(
+      fail("convert_next_step", { project: "" }),
+      /project must be a non-empty string/,
+    );
+    assert.match(
+      fail("get_current", { project: "" }),
+      /project must be a non-empty string/,
+    );
+    assert.match(
+      fail("create_todo", { title: "Invalid", project: null }),
+      /project must be a string/,
+    );
+    assert.equal((ok("list_todos", { project: "legacy" }) as Todo[]).length, 0);
     const convertedOne = ok("convert_next_step", {
       entry: legacyUid,
       index: 0,
@@ -875,5 +901,32 @@ test("runMcpStdio handles framing, chunking, oversized lines, stderr diagnostics
     if (previous === undefined) delete process.env.PMGR_DB_PATH;
     else process.env.PMGR_DB_PATH = previous;
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("stdio MCP exits on SIGTERM even when the client keeps stdin open", async () => {
+  const child = spawn(
+    process.execPath,
+    ["--import", "tsx", "src/cli.ts", "mcp"],
+    {
+      env: { ...process.env, PMGR_DB_PATH: ":memory:" },
+      stdio: ["pipe", "pipe", "pipe"],
+    },
+  );
+  const timeout = setTimeout(() => child.kill("SIGKILL"), 5000);
+  try {
+    child.stderr.once("data", () => child.kill("SIGTERM"));
+    const result = await new Promise<{
+      code: number | null;
+      signal: NodeJS.Signals | null;
+    }>((resolve, reject) => {
+      child.once("error", reject);
+      child.once("exit", (code, signal) => resolve({ code, signal }));
+    });
+    assert.deepEqual(result, { code: 0, signal: null });
+  } finally {
+    clearTimeout(timeout);
+    child.stdin.destroy();
+    child.kill();
   }
 });
