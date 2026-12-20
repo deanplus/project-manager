@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { PassThrough, Writable } from "node:stream";
 import test from "node:test";
 import { run } from "../src/cli.js";
-import { addStatus, openLedger } from "../src/db.js";
+import { addStatus, listTodos, openLedger } from "../src/db.js";
 import {
   isLoopbackHost,
   runMcpRemote,
@@ -450,15 +450,17 @@ test("HTTP MCP security, duplicate headers, /health, framing, sessions, concurre
     });
     assert.equal(badProtoHeader.status, 400);
 
-    const initWithSid = await fetch(server.url, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "Mcp-Session-Id": "should-not-exist",
-      },
-      body: JSON.stringify(makeInitPayload(1, "2025-06-18")),
-    });
-    assert.equal(initWithSid.status, 400);
+    for (const sid of ["should-not-exist", ""]) {
+      const initWithSid = await fetch(server.url, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Mcp-Session-Id": sid,
+        },
+        body: JSON.stringify(makeInitPayload(1, "2025-06-18")),
+      });
+      assert.equal(initWithSid.status, 400);
+    }
 
     const badInitParams = await fetch(server.url, {
       method: "POST",
@@ -1318,6 +1320,9 @@ test("runMcpRemote fault injection: P1-16 init failure, F06-F09, F19-F20, P1-17 
             start() {
               // never closes until aborted
             },
+            cancel() {
+              throw new Error("response stream already failed");
+            },
           }),
           { status: 200, headers: { "Content-Type": "application/json" } },
         ),
@@ -1723,5 +1728,363 @@ test("HTTP MCP 500 error boundary, edge branches, and real child-process remote 
   } finally {
     await server.close();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("LRU uses dispatch order and TTL is checked after reading the request body", async () => {
+  const db = openLedger(":memory:");
+  const server = await startMcpHttpServer({
+    db,
+    port: 0,
+    maxSessions: 2,
+    sessionTtlMs: 10,
+  });
+  const realNow = Date.now;
+  let now = realNow();
+  Date.now = () => now;
+  const post = (body: unknown, sid?: string) =>
+    fetch(server.url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...(sid ? { "Mcp-Session-Id": sid } : {}),
+      },
+      body: JSON.stringify(body),
+    });
+  try {
+    const a = (await post(makeInitPayload(1))).headers.get("mcp-session-id")!;
+    const b = (await post(makeInitPayload(2))).headers.get("mcp-session-id")!;
+    const ping = { jsonrpc: "2.0", id: 3, method: "ping" };
+    assert.equal((await post(ping, a)).status, 200);
+    await post(makeInitPayload(4));
+    assert.equal((await post(ping, a)).status, 200);
+    assert.equal((await post(ping, b)).status, 404);
+    // Simulate time advancing between receiving headers and dispatching the body.
+    server.server.once("request", () => {
+      now += 11;
+    });
+    assert.equal((await post(ping, a)).status, 404);
+  } finally {
+    Date.now = realNow;
+    await server.close();
+    db.close();
+  }
+});
+
+test("first mixed initialization batch retains write ordering during session recovery", async () => {
+  const db = openLedger(":memory:");
+  const server = await startMcpHttpServer({ db, port: 0 });
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const frames: unknown[] = [];
+  output.on("data", (chunk) => frames.push(JSON.parse(chunk.toString())));
+  let expired = false;
+  const done = runMcpRemote({
+    url: server.url,
+    input,
+    output,
+    errorOutput: new PassThrough(),
+    fetchImpl: async (url, init) => {
+      if (
+        init?.method === "POST" &&
+        String(init.body).startsWith("[") &&
+        !expired
+      ) {
+        expired = true;
+        await fetch(url, { method: "DELETE", headers: init.headers });
+      }
+      return fetch(url, init);
+    },
+  });
+  const create = (id: number, title: string) => ({
+    jsonrpc: "2.0",
+    id,
+    method: "tools/call",
+    params: { name: "create_todo", arguments: { title } },
+  });
+  try {
+    input.end(
+      [
+        makeInitPayload(1, "2025-03-26"),
+        [
+          create(2, "must not write"),
+          { jsonrpc: "2.0", method: "notifications/initialized" },
+          create(3, "must write"),
+          42,
+        ],
+      ]
+        .map((p) => JSON.stringify(p))
+        .join("\n") + "\n",
+    );
+    await done;
+    const batch = frames[1] as Array<{
+      id: number | null;
+      error?: { code: number };
+      result?: unknown;
+    }>;
+    assert.deepEqual(
+      batch.map((r) => r.id),
+      [2, 3, null],
+    );
+    assert.equal(batch[0].error?.code, -32600);
+    assert.ok(batch[1].result);
+    assert.equal(batch[2].error?.code, -32600);
+    assert.deepEqual(
+      listTodos(db).map((todo) => todo.title),
+      ["must write"],
+    );
+  } finally {
+    await server.close();
+    db.close();
+  }
+});
+
+test("remote bridge validates recovery IDs, initial notification failures and batch-level errors", async () => {
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const frames: unknown[] = [];
+  output.on("data", (chunk) => frames.push(JSON.parse(chunk.toString())));
+  const deleted: string[] = [];
+  const json = (body: unknown, sid?: string) =>
+    new Response(JSON.stringify(body), {
+      headers: {
+        "Content-Type": "application/json",
+        ...(sid ? { "Mcp-Session-Id": sid } : {}),
+      },
+    });
+  const init = (id: number, sid: string) =>
+    json(
+      { jsonrpc: "2.0", id, result: { protocolVersion: "2025-03-26" } },
+      sid,
+    );
+  const invalidBatch = {
+    jsonrpc: "2.0",
+    id: null,
+    error: { code: -32600, message: "Invalid Request" },
+  };
+  const replies = [
+    () => init(1, "one"),
+    () => json({ jsonrpc: "2.0", id: 77, result: {} }), // invalid initial notification response
+    () => init(99, "wrong"), // mismatched recovery initialize ID
+    () => init(1, "three"),
+    () => new Response(null, { status: 202 }),
+    () => new Response(null, { status: 404 }), // already recovered once for this message
+    () => init(1, "four"),
+    () => new Response(null, { status: 202 }),
+    () => json(invalidBatch), // a valid batch cannot be collapsed into a null-ID error
+    () => json(invalidBatch), // but oversized batch can
+    () =>
+      json([
+        { jsonrpc: "2.0", id: 6, result: {} },
+        { jsonrpc: "2.0", id: 6, result: {} },
+      ]),
+    () => new Response(null, { status: 404 }),
+    () => init(1, "five"),
+    () => new Response(null, { status: 202 }),
+    () => new Response(null, { status: 404 }), // second 404 after recovery from an active session
+  ];
+  let idx = 0;
+  const done = runMcpRemote({
+    url: "http://127.0.0.1:3100/mcp",
+    input,
+    output,
+    errorOutput: new PassThrough(),
+    fetchImpl: async (_url, req) => {
+      if (req?.method === "DELETE") {
+        deleted.push((req.headers as Record<string, string>)["Mcp-Session-Id"]);
+        return new Response(null, { status: 204 });
+      }
+      assert.ok(idx < replies.length);
+      return replies[idx++]();
+    },
+  });
+  const ping = (id: number) => ({ jsonrpc: "2.0", id, method: "ping" });
+  input.end(
+    [
+      makeInitPayload(1, "2025-03-26"),
+      { jsonrpc: "2.0", method: "notifications/initialized" },
+      ping(2),
+      ping(3),
+      [ping(4), ping(5)],
+      Array.from({ length: 21 }, (_, index) => ping(10 + index)),
+      [ping(6), ping(7)],
+      ping(8),
+    ]
+      .map((p) => JSON.stringify(p))
+      .join("\n") + "\n",
+  );
+  await done;
+  assert.equal(idx, replies.length);
+  assert.deepEqual(deleted, ["one", "wrong"]);
+  assert.equal((frames[1] as { id: number }).id, 2);
+  assert.equal((frames[2] as { id: number }).id, 3);
+  assert.deepEqual(
+    (frames[3] as Array<{ id: number; error: { code: number } }>).map((r) => [
+      r.id,
+      r.error.code,
+    ]),
+    [
+      [4, -32603],
+      [5, -32603],
+    ],
+  );
+  assert.deepEqual(frames[4], invalidBatch);
+  assert.deepEqual(
+    (frames[5] as Array<{ id: number; error: { code: number } }>).map((r) => [
+      r.id,
+      r.error.code,
+    ]),
+    [
+      [6, -32603],
+      [7, -32603],
+    ],
+  );
+  assert.match(
+    (frames[6] as { error: { message: string } }).error.message,
+    /404 after re-initialization/,
+  );
+});
+
+test("remote bridge bounds notification response bodies and cleans up invalid handshakes", async () => {
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const diagnostics = new PassThrough();
+  let errors = "";
+  diagnostics.on("data", (chunk) => {
+    errors += chunk.toString();
+  });
+  let postCount = 0;
+  const deleted: string[] = [];
+  const done = runMcpRemote({
+    url: "http://127.0.0.1:3100/mcp",
+    input,
+    output,
+    errorOutput: diagnostics,
+    maxResponseBytes: 120,
+    fetchImpl: async (_url, req) => {
+      if (req?.method === "DELETE") {
+        deleted.push((req.headers as Record<string, string>)["Mcp-Session-Id"]);
+        return new Response("x".repeat(200), { status: 200 });
+      }
+      postCount++;
+      if (postCount === 1 || postCount === 3 || postCount === 5) {
+        return new Response(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            result: { protocolVersion: "2025-06-18" },
+          }),
+          {
+            headers: {
+              "Content-Type": "application/json",
+              "Mcp-Session-Id": String(postCount),
+            },
+          },
+        );
+      }
+      if (postCount === 2)
+        return new Response("x".repeat(121), { status: 202 });
+      if (postCount === 6) return new Response(null, { status: 202 });
+      // A 202 with a nonempty body also fails recovery.
+      return new Response("x", { status: 202 });
+    },
+  });
+  input.end(
+    [
+      makeInitPayload(1),
+      { jsonrpc: "2.0", method: "notifications/initialized" },
+      { jsonrpc: "2.0", id: 2, method: "ping" },
+      { jsonrpc: "2.0", id: 3, method: "ping" },
+    ]
+      .map((p) => JSON.stringify(p))
+      .join("\n") + "\n",
+  );
+  await done;
+  assert.equal(postCount, 7);
+  assert.deepEqual(deleted, ["1", "3", "5"]);
+  assert.match(errors, /PMGR_MCP_MAX_RESPONSE_BYTES/);
+});
+
+test("bridge shutdown interrupts a pending 404 recovery and normal EOF flushes stdout before DELETE", async () => {
+  const idle = new PassThrough();
+  let idleRequests = 0;
+  const idleDone = runMcpRemote({
+    url: "http://127.0.0.1:3100/mcp",
+    input: idle,
+    output: new PassThrough(),
+    errorOutput: new PassThrough(),
+    fetchImpl: async () => {
+      idleRequests++;
+      return new Response(null, { status: 500 });
+    },
+  });
+  idle.destroy();
+  await idleDone;
+  assert.equal(idleRequests, 0);
+  for (const abort of [true, false]) {
+    const input = new PassThrough();
+    let flushed = false;
+    const output = new Writable({
+      write(_chunk, _encoding, callback) {
+        setImmediate(() => {
+          flushed = true;
+          callback();
+        });
+      },
+    });
+    let posts = 0;
+    let deleted = false;
+    let deletedAfterFlush = false;
+    const done = runMcpRemote({
+      url: "http://127.0.0.1:3100/mcp",
+      input,
+      output,
+      errorOutput: new PassThrough(),
+      fetchImpl: async (_url, req) => {
+        if (req?.method === "DELETE") {
+          deleted = true;
+          deletedAfterFlush = flushed;
+          return new Response(null, { status: 204 });
+        }
+        posts++;
+        if (posts === 1)
+          return new Response(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: 1,
+              result: { protocolVersion: "2025-06-18" },
+            }),
+            {
+              headers: {
+                "Content-Type": "application/json",
+                "Mcp-Session-Id": "test-session",
+              },
+            },
+          );
+        return new Response(
+          new ReadableStream({
+            cancel() {
+              input.emit("close");
+            },
+          }),
+          { status: 404 },
+        );
+      },
+    });
+    input.write(JSON.stringify(makeInitPayload(1)) + "\n");
+    if (abort)
+      input.write(
+        JSON.stringify({ jsonrpc: "2.0", id: 2, method: "ping" }) + "\n",
+      );
+    else input.end();
+    await done;
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(posts, abort ? 2 : 1);
+    assert.equal(flushed, true);
+    if (!abort) {
+      assert.equal(deleted, true);
+      assert.equal(deletedAfterFlush, true);
+    }
+    input.destroy();
   }
 });

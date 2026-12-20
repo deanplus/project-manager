@@ -1408,15 +1408,7 @@ export function startMcpHttpServer(
 
   const evictLruSessionIfNeeded = () => {
     if (sessions.size < maxSessions) return;
-    let oldestId: string | null = null;
-    let oldestTime = Infinity;
-    for (const [id, entry] of sessions) {
-      if (entry.lastSeenAt < oldestTime) {
-        oldestTime = entry.lastSeenAt;
-        oldestId = id;
-      }
-    }
-    sessions.delete(oldestId!);
+    sessions.delete(sessions.keys().next().value!);
   };
 
   const handleHttpRequest = async (
@@ -1512,9 +1504,6 @@ export function startMcpHttpServer(
       return;
     }
 
-    const now = Date.now();
-    sweepExpiredSessions(now);
-
     const sessionIdHeader =
       typeof req.headers["mcp-session-id"] === "string"
         ? req.headers["mcp-session-id"].trim()
@@ -1537,6 +1526,7 @@ export function startMcpHttpServer(
     }
 
     if (req.method === "DELETE") {
+      sweepExpiredSessions(Date.now());
       if (!sessionIdHeader) {
         sendHttpJson(res, 400, { error: "Mcp-Session-Id header is required" });
         return;
@@ -1593,8 +1583,10 @@ export function startMcpHttpServer(
       return;
     }
 
+    const now = Date.now();
+    sweepExpiredSessions(now);
     if (isInitializeRequest(parsed)) {
-      if (sessionIdHeader) {
+      if (req.headers["mcp-session-id"] !== undefined) {
         sendHttpJson(res, 400, {
           error: "initialize must not include Mcp-Session-Id",
         });
@@ -1645,6 +1637,9 @@ export function startMcpHttpServer(
       return;
     }
     existing.lastSeenAt = now;
+    // Map insertion order records access order even within the same millisecond.
+    sessions.delete(sessionIdHeader);
+    sessions.set(sessionIdHeader, existing);
     const response = handleMcpPayload(
       db,
       parsed,
@@ -1775,21 +1770,12 @@ type OutgoingPayloadClass =
       kind: "batch";
       expectedIds: JsonRpcId[];
       expectedNullErrors: number;
-      isEmpty: boolean;
+      size: number;
       isNotificationOnly: boolean;
     };
 
 function classifyOutgoingPayload(payload: unknown): OutgoingPayloadClass {
   if (Array.isArray(payload)) {
-    if (payload.length === 0) {
-      return {
-        kind: "batch",
-        expectedIds: [],
-        expectedNullErrors: 0,
-        isEmpty: true,
-        isNotificationOnly: false,
-      };
-    }
     const expectedIds: JsonRpcId[] = [];
     let expectedNullErrors = 0;
     for (const item of payload) {
@@ -1811,8 +1797,11 @@ function classifyOutgoingPayload(payload: unknown): OutgoingPayloadClass {
       kind: "batch",
       expectedIds,
       expectedNullErrors,
-      isEmpty: false,
-      isNotificationOnly: expectedIds.length === 0 && expectedNullErrors === 0,
+      size: payload.length,
+      isNotificationOnly:
+        payload.length > 0 &&
+        expectedIds.length === 0 &&
+        expectedNullErrors === 0,
     };
   }
   if (isInitializeRequest(payload)) {
@@ -1855,7 +1844,7 @@ function formatBridgeError(
       errorResponse(id, -32603, message),
     );
   }
-  if (classification.isEmpty || classification.expectedNullErrors > 0) {
+  if (classification.size === 0 || classification.expectedNullErrors > 0) {
     return errorResponse(null, -32603, message);
   }
   return null;
@@ -1864,6 +1853,7 @@ function formatBridgeError(
 function validateHttpResponseEnvelope(
   classification: OutgoingPayloadClass,
   parsed: unknown,
+  protocolVersion: string | null = null,
 ): boolean {
   if (
     classification.kind === "initialize" ||
@@ -1883,17 +1873,20 @@ function validateHttpResponseEnvelope(
   if (classification.kind === "notification") {
     return false;
   }
-  // Batch: server may reject the whole batch with a single id:null JSON-RPC error
-  // (e.g. empty batch, oversized batch, or protocol >= 2025-06-18).
-  if (
-    isValidJsonRpcResponseObject(parsed) &&
-    parsed.id === null &&
-    Object.prototype.hasOwnProperty.call(parsed, "error")
-  ) {
-    return true;
+  // Only batch-level rejection can replace the expected per-item responses.
+  const rejectsWholeBatch =
+    classification.size === 0 ||
+    classification.size > MCP_MAX_BATCH_SIZE ||
+    (protocolVersion !== null && protocolVersion > "2025-03-26");
+  if (rejectsWholeBatch) {
+    return (
+      isValidJsonRpcResponseObject(parsed) &&
+      parsed.id === null &&
+      "error" in parsed &&
+      parsed.error.code === -32600
+    );
   }
   if (
-    classification.isEmpty ||
     classification.isNotificationOnly ||
     !Array.isArray(parsed) ||
     parsed.length !==
@@ -1938,7 +1931,9 @@ async function readLimitedResponseText(
   const chunks: Uint8Array[] = [];
   let total = 0;
   const onAbort = () => {
-    void reader.cancel();
+    void reader.cancel().catch(() => {
+      // Fetch may already have errored the stream when the signal fires.
+    });
   };
   signal.addEventListener("abort", onAbort, { once: true });
   try {
@@ -2004,10 +1999,12 @@ export function runMcpRemote(options: McpRemoteOptions): Promise<void> {
   let sessionId: string | null = null;
   let negotiatedVersion: string | null = null;
   let lastInitializeRaw: string | null = null;
+  let lastInitializeId: JsonRpcId | null = null;
   let clientSentInitialized = false;
   let serverInitialized = false;
 
   let activeController: AbortController | null = null;
+  const shutdown = new AbortController();
   const decoder = new TextDecoder("utf-8", { fatal: true });
 
   const buildHeaders = (
@@ -2054,14 +2051,16 @@ export function runMcpRemote(options: McpRemoteOptions): Promise<void> {
           redirect: "error",
           signal,
         });
-        await res.arrayBuffer();
+        await res.body?.cancel();
       });
     } catch {
       // Best-effort cleanup only.
     }
   };
 
-  const reinitializeSession = async (): Promise<boolean> => {
+  const reinitializeSession = async (
+    replayInitialized: boolean,
+  ): Promise<boolean> => {
     let newSessionId: string | null = null;
     try {
       const initOk = await withRequestTimeout(
@@ -2074,6 +2073,7 @@ export function runMcpRemote(options: McpRemoteOptions): Promise<void> {
             redirect: "error",
             signal,
           });
+          newSessionId = initRes.headers.get("mcp-session-id")?.trim() || null;
           if (
             initRes.status !== 200 ||
             parseMediaType(initRes.headers.get("content-type")) !==
@@ -2082,7 +2082,6 @@ export function runMcpRemote(options: McpRemoteOptions): Promise<void> {
             await initRes.body?.cancel();
             return false;
           }
-          newSessionId = initRes.headers.get("mcp-session-id")?.trim() || null;
           const bodyText = await readLimitedResponseText(
             initRes,
             maxResponseBytes,
@@ -2092,6 +2091,7 @@ export function runMcpRemote(options: McpRemoteOptions): Promise<void> {
           if (
             !newSessionId ||
             !isValidJsonRpcResponseObject(initJson) ||
+            initJson.id !== lastInitializeId ||
             !Object.prototype.hasOwnProperty.call(initJson, "result")
           ) {
             return false;
@@ -2103,12 +2103,12 @@ export function runMcpRemote(options: McpRemoteOptions): Promise<void> {
           );
         },
       );
-      if (!initOk || !newSessionId) {
+      if (!initOk || !newSessionId || shutdown.signal.aborted) {
         await deleteSessionBestEffort(newSessionId, null);
         return false;
       }
 
-      if (clientSentInitialized) {
+      if (replayInitialized) {
         const notifOk = await withRequestTimeout(
           requestTimeoutMs,
           async (signal) => {
@@ -2122,18 +2122,22 @@ export function runMcpRemote(options: McpRemoteOptions): Promise<void> {
               redirect: "error",
               signal,
             });
-            await notifRes.arrayBuffer();
-            return notifRes.status === 202;
+            const body = await readLimitedResponseText(
+              notifRes,
+              maxResponseBytes,
+              signal,
+            );
+            return notifRes.status === 202 && body.length === 0;
           },
         );
-        if (!notifOk) {
+        if (!notifOk || shutdown.signal.aborted) {
           await deleteSessionBestEffort(newSessionId, negotiatedVersion);
           return false;
         }
       }
 
       sessionId = newSessionId;
-      serverInitialized = clientSentInitialized;
+      serverInitialized = replayInitialized;
       return true;
     } catch {
       await deleteSessionBestEffort(newSessionId, negotiatedVersion);
@@ -2143,21 +2147,15 @@ export function runMcpRemote(options: McpRemoteOptions): Promise<void> {
 
   const writeStdout = async (payload: unknown): Promise<void> => {
     const line = `${JSON.stringify(payload)}\n`;
-    if (!output.writable) return;
-    const ok = output.write(line);
-    if (!ok) {
-      await new Promise<void>((resolveDrain) => {
-        const onDone = () => {
-          output.off("drain", onDone);
-          output.off("close", onDone);
-          output.off("error", onDone);
-          resolveDrain();
-        };
-        output.once("drain", onDone);
-        output.once("close", onDone);
-        output.once("error", onDone);
-      });
-    }
+    if (shutdown.signal.aborted || !output.writable) return;
+    await new Promise<void>((resolveWrite) => {
+      const onDone = () => {
+        shutdown.signal.removeEventListener("abort", onDone);
+        resolveWrite();
+      };
+      shutdown.signal.addEventListener("abort", onDone, { once: true });
+      output.write(line, onDone);
+    });
   };
 
   const emitFailure = async (
@@ -2177,7 +2175,16 @@ export function runMcpRemote(options: McpRemoteOptions): Promise<void> {
     parsed: unknown,
     classification: OutgoingPayloadClass,
   ): Promise<void> => {
-    const hasInitNotif = containsInitializedNotification(parsed);
+    const hasInitNotif =
+      containsInitializedNotification(parsed) &&
+      (classification.kind !== "batch" ||
+        (negotiatedVersion === "2025-03-26" &&
+          classification.size <= MCP_MAX_BATCH_SIZE));
+    // For the first mixed initialize-notification batch, preserve its order on
+    // recovery: replaying the notification ahead of earlier requests changes semantics.
+    const replayInitialized =
+      clientSentInitialized ||
+      (hasInitNotif && classification.kind === "notification");
     if (hasInitNotif) {
       clientSentInitialized = true;
     }
@@ -2187,6 +2194,7 @@ export function runMcpRemote(options: McpRemoteOptions): Promise<void> {
       (classification.kind === "batch" && classification.isNotificationOnly);
 
     if (classification.kind === "initialize") {
+      let newSid: string | null = null;
       try {
         const outcome = await withRequestTimeout(
           requestTimeoutMs,
@@ -2198,6 +2206,7 @@ export function runMcpRemote(options: McpRemoteOptions): Promise<void> {
               redirect: "error",
               signal,
             });
+            newSid = res.headers.get("mcp-session-id")?.trim() || null;
             if (
               (res.status !== 200 && res.status !== 400) ||
               parseMediaType(res.headers.get("content-type")) !==
@@ -2225,39 +2234,43 @@ export function runMcpRemote(options: McpRemoteOptions): Promise<void> {
             return {
               kind: "ok" as const,
               status: res.status,
-              newSid: res.headers.get("mcp-session-id")?.trim() || null,
               body,
             };
           },
         );
         if (outcome.kind === "error") {
+          await deleteSessionBestEffort(newSid, null);
           await emitFailure(classification, outcome.message);
           return;
         }
         if (Object.prototype.hasOwnProperty.call(outcome.body, "error")) {
+          await deleteSessionBestEffort(newSid, null);
           await writeStdout(outcome.body);
           return;
         }
         const result = (outcome.body as JsonRpcSuccess).result;
         if (
           outcome.status !== 200 ||
-          !outcome.newSid ||
+          !newSid ||
           !isPlainObject(result) ||
           typeof result.protocolVersion !== "string"
         ) {
+          await deleteSessionBestEffort(newSid, null);
           await emitFailure(
             classification,
             "Remote MCP initialize missing Mcp-Session-Id or protocolVersion",
           );
           return;
         }
-        sessionId = outcome.newSid;
+        sessionId = newSid;
         negotiatedVersion = result.protocolVersion;
         lastInitializeRaw = rawText;
+        lastInitializeId = classification.id;
         clientSentInitialized = false;
         serverInitialized = false;
         await writeStdout(outcome.body);
       } catch (error) {
+        await deleteSessionBestEffort(newSid, null);
         const detail =
           error instanceof ValidationError
             ? error.message
@@ -2267,12 +2280,14 @@ export function runMcpRemote(options: McpRemoteOptions): Promise<void> {
       return;
     }
 
+    let recoveryAttempted = false;
     if (
       sessionId === null &&
       lastInitializeRaw !== null &&
       negotiatedVersion !== null
     ) {
-      const recovered = await reinitializeSession();
+      recoveryAttempted = true;
+      const recovered = await reinitializeSession(replayInitialized);
       if (!recovered) {
         await emitFailure(
           classification,
@@ -2280,15 +2295,28 @@ export function runMcpRemote(options: McpRemoteOptions): Promise<void> {
         );
         return;
       }
-      if (hasInitNotif && isPureNotification && serverInitialized) {
+      if (
+        hasInitNotif &&
+        classification.kind === "notification" &&
+        serverInitialized
+      ) {
         return;
       }
     }
+
+    const clearFailedHandshake = async () => {
+      if (hasInitNotif && !serverInitialized) {
+        const stale = sessionId;
+        sessionId = null;
+        await deleteSessionBestEffort(stale, negotiatedVersion);
+      }
+    };
 
     const sendOnce = async (): Promise<
       { kind: "retry-404" } | { kind: "done" }
     > => {
       try {
+        shutdown.signal.throwIfAborted();
         const outcome = await withRequestTimeout(
           requestTimeoutMs,
           async (signal) => {
@@ -2304,7 +2332,16 @@ export function runMcpRemote(options: McpRemoteOptions): Promise<void> {
               return { kind: "retry-404" as const };
             }
             if (res.status === 202) {
-              await res.arrayBuffer();
+              const body = await readLimitedResponseText(
+                res,
+                maxResponseBytes,
+                signal,
+              );
+              if (body.length !== 0) {
+                throw new ValidationError(
+                  "Remote MCP HTTP 202 response must have an empty body",
+                );
+              }
               return { kind: "accepted" as const };
             }
             if (
@@ -2333,6 +2370,7 @@ export function runMcpRemote(options: McpRemoteOptions): Promise<void> {
             if (hasInitNotif) serverInitialized = true;
             return { kind: "done" };
           }
+          await clearFailedHandshake();
           await emitFailure(
             classification,
             "Remote MCP server returned unexpected HTTP 202 for request",
@@ -2340,19 +2378,21 @@ export function runMcpRemote(options: McpRemoteOptions): Promise<void> {
           return { kind: "done" };
         }
         if (outcome.kind === "http-error") {
-          if (hasInitNotif && !serverInitialized) {
-            const stale = sessionId;
-            sessionId = null;
-            serverInitialized = false;
-            await deleteSessionBestEffort(stale, negotiatedVersion);
-          }
+          await clearFailedHandshake();
           await emitFailure(
             classification,
             `Remote MCP request failed: HTTP ${outcome.status}`,
           );
           return { kind: "done" };
         }
-        if (!validateHttpResponseEnvelope(classification, outcome.body)) {
+        if (
+          !validateHttpResponseEnvelope(
+            classification,
+            outcome.body,
+            negotiatedVersion,
+          )
+        ) {
+          await clearFailedHandshake();
           await emitFailure(
             classification,
             "Remote MCP response failed JSON-RPC envelope validation",
@@ -2363,12 +2403,7 @@ export function runMcpRemote(options: McpRemoteOptions): Promise<void> {
         await writeStdout(outcome.body);
         return { kind: "done" };
       } catch (error) {
-        if (hasInitNotif && !serverInitialized) {
-          const stale = sessionId;
-          sessionId = null;
-          serverInitialized = false;
-          await deleteSessionBestEffort(stale, negotiatedVersion);
-        }
+        await clearFailedHandshake();
         const detail =
           error instanceof ValidationError
             ? error.message
@@ -2383,7 +2418,15 @@ export function runMcpRemote(options: McpRemoteOptions): Promise<void> {
 
     sessionId = null;
     serverInitialized = false;
-    const recovered = await reinitializeSession();
+    if (shutdown.signal.aborted) return;
+    if (recoveryAttempted) {
+      await emitFailure(
+        classification,
+        "Remote MCP request failed: HTTP 404 after re-initialization",
+      );
+      return;
+    }
+    const recovered = await reinitializeSession(replayInitialized);
     if (!recovered) {
       await emitFailure(
         classification,
@@ -2391,7 +2434,11 @@ export function runMcpRemote(options: McpRemoteOptions): Promise<void> {
       );
       return;
     }
-    if (hasInitNotif && isPureNotification && serverInitialized) {
+    if (
+      hasInitNotif &&
+      classification.kind === "notification" &&
+      serverInitialized
+    ) {
       return;
     }
     const second = await sendOnce();
@@ -2545,8 +2592,9 @@ export function runMcpRemote(options: McpRemoteOptions): Promise<void> {
       } finally {
         processing = false;
       }
-      if (
-        !aborted &&
+      if (aborted) {
+        await finalize(true);
+      } else if (
         inputEnded &&
         pendingChunks.length === 0 &&
         queue.length === 0
@@ -2576,22 +2624,22 @@ export function runMcpRemote(options: McpRemoteOptions): Promise<void> {
     };
 
     const onAbnormalClose = () => {
+      if (aborted) return;
       aborted = true;
+      input.pause();
       pendingChunks.length = 0;
       queue.length = 0;
       lineBuffer = Buffer.alloc(0);
       activeController?.abort();
-      void finalize(false);
+      shutdown.abort();
+      // Let the interrupted exchange finish its cleanup before deleting the
+      // active session. Otherwise a 404 recovery can race with finalization.
+      if (!processing) void finalize(true);
     };
 
     /* c8 ignore start -- signal handlers only trigger on real process stdin */
     const onSignal = () => {
-      aborted = true;
-      pendingChunks.length = 0;
-      queue.length = 0;
-      lineBuffer = Buffer.alloc(0);
-      activeController?.abort();
-      void finalize(true);
+      onAbnormalClose();
     };
     if (input === process.stdin) {
       process.once("SIGINT", onSignal);

@@ -830,6 +830,7 @@ if (
     if (
       result &&
       typeof result === "object" &&
+      "healthUrl" in result &&
       "close" in result &&
       typeof (result as { close?: unknown }).close === "function"
     ) {
