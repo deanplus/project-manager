@@ -9,6 +9,7 @@ import { PassThrough, Writable } from "node:stream";
 import test from "node:test";
 import { run } from "../src/cli.js";
 import { addStatus, listTodos, openLedger } from "../src/db.js";
+import { ValidationError } from "../src/domain.js";
 import {
   isLoopbackHost,
   runMcpRemote,
@@ -1122,7 +1123,7 @@ test("runMcpRemote fault injection: P1-16 init failure, F06-F09, F19-F20, P1-17 
   // 2. F07: re-init failures (version drift, mid-recovery notif non-202, double 404, notifications/initialized hitting 404, re-init network throw)
   {
     let step = 0;
-    const { out } = await runScript(
+    const { out, err } = await runScript(
       [
         JSON.stringify(makeInitPayload(1, "2025-06-18")),
         JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
@@ -1186,7 +1187,14 @@ test("runMcpRemote fault injection: P1-16 init failure, F06-F09, F19-F20, P1-17 
         }
         if (step === 8) return new Response(null, { status: 500 });
         // id 4 -> reinit throws network error
-        if (step === 9) throw new Error("network down");
+        if (step === 9) {
+          throw new TypeError("network down", {
+            cause: Object.assign(new Error("connect failed"), {
+              code: "ECONNREFUSED",
+              syscall: "connect",
+            }),
+          });
+        }
         // id 5 -> reinit succeeds, then request hits double 404
         if (step === 10) {
           return jsonRes(
@@ -1219,6 +1227,10 @@ test("runMcpRemote fault injection: P1-16 init failure, F06-F09, F19-F20, P1-17 
     assert.equal((out[1] as { id: number; error: { code: number } }).id, 2);
     assert.equal((out[2] as { id: number; error: { code: number } }).id, 3);
     assert.equal((out[3] as { id: number; error: { code: number } }).id, 4);
+    assert.match(
+      err,
+      /re-initialization transport error \(ECONNREFUSED \/ connect\)/,
+    );
     assert.match(
       (out[4] as { error: { message: string } }).error.message,
       /404 after re-initialization/,
@@ -2132,7 +2144,25 @@ test("remote bridge logs safe transport error codes to stderr without leaking se
       if (call === 3) {
         throw new TypeError("secret-token-should-not-leak");
       }
-      throw "raw-non-error-secret";
+      if (call === 4) throw "raw-non-error-secret";
+      if (call === 5) {
+        throw Object.assign(new Error("synthetic detail"), {
+          code: "SYNTHETIC_PRIVATE_VALUE",
+          syscall: "synthetic-private-value\nforged log line",
+          name: "synthetic-private-name",
+        });
+      }
+      if (call === 6) throw new ValidationError("synthetic-private-detail");
+      if (call === 7) {
+        throw Object.assign(new Error("synthetic detail"), {
+          name: "synthetic-private-name",
+        });
+      }
+      throw {
+        get cause() {
+          throw new Error("synthetic-private-detail");
+        },
+      };
     },
   });
 
@@ -2140,10 +2170,14 @@ test("remote bridge logs safe transport error codes to stderr without leaking se
   input.write(`${JSON.stringify(makeInitPayload(2))}\n`);
   input.write(`${JSON.stringify(makeInitPayload(3))}\n`);
   input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 4, method: "ping" })}\n`);
+  input.write(`${JSON.stringify(makeInitPayload(5))}\n`);
+  input.write(`${JSON.stringify(makeInitPayload(6))}\n`);
+  input.write(`${JSON.stringify(makeInitPayload(7))}\n`);
+  input.write(`${JSON.stringify(makeInitPayload(8))}\n`);
   input.end();
   await done;
 
-  assert.equal(out.length, 4);
+  assert.equal(out.length, 8);
   assert.equal(
     out[0].error.message,
     "Remote MCP initialize transport error (EHOSTUNREACH / connect)",
@@ -2157,10 +2191,17 @@ test("remote bridge logs safe transport error codes to stderr without leaking se
     "Remote MCP initialize transport error (TypeError)",
   );
   assert.equal(out[3].error.message, "Remote MCP transport error");
+  for (const response of out.slice(4)) {
+    assert.equal(
+      response.error.message,
+      "Remote MCP initialize transport error",
+    );
+  }
   assert.match(errText, /EHOSTUNREACH \/ connect/);
   assert.match(errText, /\(EPERM\)/);
   assert.match(errText, /\(TypeError\)/);
   assert.doesNotMatch(errText, /secret-token-should-not-leak/);
   assert.doesNotMatch(errText, /raw-non-error-secret/);
+  assert.doesNotMatch(errText, /synthetic.private|forged log line/i);
   assert.doesNotMatch(errText, new RegExp(VALID_TOKEN));
 });
