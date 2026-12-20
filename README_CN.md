@@ -39,7 +39,7 @@ PMGR_DB_PATH=/absolute/path/projects.sqlite npx --yes --package project-mgr pmgr
 npx skills add deanplus/project-manager
 ```
 
-安装器会检测支持的 Agent，并询问安装目标。无需单独安装 `project-mgr`：该 Skill 会通过 `npx` 运行 CLI。安装后重启或重新加载所选 Agent。
+安装器会检测支持的 Agent，并询问安装目标。请提前全局安装或本地构建 `pmgr` CLI（如 `npm install --global project-mgr`），使 Agent 可直接调用 `pmgr` 而无需自动通过 `npx` 下载依赖。安装后重启或重新加载所选 Agent。
 
 ### 调用 Skill
 
@@ -499,3 +499,23 @@ openssl rand -hex 32
 ```
 
 `pmgr mcp --remote` 面向 JSON 响应模式的 Streamable HTTP 服务端（`pmgr mcp --http`，非 SSE 流式服务端），禁用 HTTP 重定向，严格校验 JSON-RPC 2.0 响应结构与请求 ID，仅在服务端返回 `404`（确认会话过期且未执行工具）时自动重初始化并重试一次，绝不对超时或 `5xx` 自动重试写操作。
+
+### 原生 CLI 远程模式（`~/.config/project-mgr/config.env` 或 `PMGR_REMOTE_URL`）
+
+对于具备终端/命令行能力的 Agent、Agent Skill 与脚本，普通 `pmgr` 子命令（`current`、`history`、`next`、`todos`、`projects`、`list`、`at`、`set-project`、`add`、`todo-add`、`todo-update`、`todo-convert`、`complete`、`revoke-completion`）可直接访问远端 `pmgr mcp --http` 服务，无需在各个客户端分别注册 MCP。
+
+创建权限为 `0600` 的配置文件 `~/.config/project-mgr/config.env`（可用 `PMGR_CONFIG_PATH` 覆盖路径）：
+
+```dotenv
+PMGR_REMOTE_URL=http://192.168.x.x:3100/mcp
+PMGR_MCP_TOKEN=<字面量64位十六进制Token>
+```
+
+也可以在 `config.env` 中写绝对路径 `PMGR_DB_PATH=/absolute/path/to/project-mgr.sqlite` 指向本地 SQLite，或通过环境变量按次覆盖（`PMGR_DB_PATH` 切本地，或 `PMGR_REMOTE_URL` + `PMGR_MCP_TOKEN` 切远程）。
+
+规则与边界：
+
+- **优先级与凭据同源绑定**：同时设置 `PMGR_DB_PATH` 与 `PMGR_REMOTE_URL` 会直接报错；显式 `PMGR_DB_PATH` 会跳过 `config.env`（保证隔离测试互不干扰）。`PMGR_REMOTE_URL` 与 `PMGR_MCP_TOKEN` 严格同源绑定（`config.env` 不会借用环境变量中的 `PMGR_MCP_TOKEN`，环境变量 `PMGR_REMOTE_URL` 也不会读取 `config.env` 中的 Token）。
+- **配置失败关闭与安全约束**：配置文件必须为普通文件（<= 64 KiB、合法 UTF-8，仅允许 `PMGR_REMOTE_URL`、`PMGR_MCP_TOKEN`、`PMGR_MCP_MAX_RESPONSE_BYTES`、`PMGR_DB_PATH`，拒绝未知键、重复键与相对 `PMGR_DB_PATH`）。请保持 `0600` 权限，且明文 HTTP 仅限可信局域网或搭配 TLS/Tailscale 使用。
+- **不自动重试写操作**：每次远程 CLI 调用建立短生命周期会话、校验必要返回字段并在退出时清理会话。提交前被拒（`401`/`403`/`413`/参数校验错误）直接报错；写操作发出后的网络/超时/`5xx`/响应结构异常会提示写入结果不确定且不自动重试。
+- **远程模式边界**：远程 `add` 不支持 `--description`/`--notes`（请单独使用 `pmgr set-project` 保证原子性）；远程 `--project` 查询遵循服务端 slug 校验且请求体受 128 KiB 限制；本机账本专用命令（`import`、`export`、`migrate`、`serve`）在远程模式下会失败关闭，请在账本主机运行或用 `PMGR_DB_PATH` 指定本地文件。`pmgr --help`、`pmgr --version` 与 `pmgr mcp` 不读取 `config.env`。

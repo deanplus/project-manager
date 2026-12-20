@@ -1,5 +1,19 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- Add native remote CLI mode (`~/.config/project-mgr/config.env`, `PMGR_CONFIG_PATH`, and `PMGR_REMOTE_URL`) and exported `callRemoteMcpTool` helper so all 13 standard `pmgr` CLI commands (`current`, `history`, `next`, `todos`, `projects`, `list`, `at`, `set-project`, `add`, `todo-add`, `todo-update`, `todo-convert`, `complete`, `revoke-completion`) can talk directly to a remote `pmgr mcp --http` server without per-client MCP registration:
+  - Enforces non-blocking bounded (`<= 64 KiB`) strict `.env` config parsing with zero-leak diagnostics, fail-closed `PMGR_DB_PATH`/`PMGR_REMOTE_URL` conflict checks, strict bidirectional same-source URL/token binding, and absolute `PMGR_DB_PATH` validation in `config.env`.
+  - Performs full MCP Streamable HTTP handshake (`initialize` + empty-body HTTP `202` `notifications/initialized` + `tools/call`), captures `Mcp-Session-Id` before body validation for guaranteed `finally` `DELETE` cleanup, validates required domain fields per command, never auto-retries dispatched writes, and distinguishes pre-commit rejections from uncertain write outcomes.
+  - Fails closed on host-local commands (`import`, `export`, `migrate`, `serve`) and non-atomic `add --description`/`--notes` in remote mode, while keeping `pmgr --help`, `pmgr --version`, and `pmgr mcp` isolated from `config.env`.
+- Allow `databasePath(path?)` to accept an optional explicit path so `pmgr migrate` reports the actual resolved SQLite path when configured via `config.env`.
+
+### Changed
+
+- Update `skills/project-mgr/SKILL.md`, `README.md`, and `README_CN.md` to make the `pmgr` CLI primary for shell-capable agents (local or remote via one config file), reserve MCP mode for clients without shell access, align `README` Skill install notes with the installed-CLI rule, and note host-side backup before remote `todo-convert --all`.
+
 ## 0.6.0 - 2026-12-20
 
 ### Added

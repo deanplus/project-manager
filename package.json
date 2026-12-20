@@ -14,7 +14,7 @@
     "lint": "eslint .",
     "format": "prettier --write .",
     "format-check": "prettier --check .",
-    "test": "tsx --test test/**/*.test.ts",
+    "test": "tsx --import ./test/setup-env.ts --test test/**/*.test.ts",
     "coverage": "c8 --all --extension .ts --exclude 'dist/**' --exclude 'test/**' --check-coverage --statements 100 --branches 100 --functions 100 --lines 100 pnpm test"
   },
   "dependencies": {

@@ -134,8 +134,8 @@ function resolveDatabaseTarget(path?: string): {
   };
 }
 
-export function databasePath(): string {
-  return resolveDatabaseTarget().targetPath;
+export function databasePath(path?: string): string {
+  return resolveDatabaseTarget(path).targetPath;
 }
 
 function existingTables(db: Ledger): Set<string> {

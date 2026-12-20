@@ -1,9 +1,19 @@
 #!/usr/bin/env node
-import { readFileSync, realpathSync } from "node:fs";
-import { basename } from "node:path";
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  openSync,
+  readFileSync,
+  readSync,
+  realpathSync,
+} from "node:fs";
+import { homedir } from "node:os";
+import { basename, isAbsolute, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
   addStatus,
+  callRemoteMcpTool,
   CURRENT_SCHEMA_VERSION,
   createTodo,
   convertNextSteps,
@@ -17,17 +27,28 @@ import {
   importLedger,
   exportLedger,
   changeCompletion,
+  type CompletionEvent,
+  type CurrentStatusEntry,
+  type OpenWorkItem,
+  type ProjectMetadata,
   type Source,
+  type StatusEntry,
+  type Todo,
   listProjects,
   openLedger,
+  parsePositiveIntSetting,
   parseTime,
   type ProjectOverview,
   type ProjectStatus,
   setProjectMetadata,
+  sources,
   startServer,
   startMcpHttpServer,
+  statuses,
   runMcpRemote,
   runMcpStdio,
+  validateMcpToken,
+  validateRemoteUrl,
   ValidationError,
 } from "./index.js";
 
@@ -293,6 +314,9 @@ Options:
 
 Environment:
   PMGR_DB_PATH        SQLite path (default: ~/.local/share/project-mgr/project-mgr.sqlite)
+  PMGR_REMOTE_URL     Remote MCP HTTP endpoint (e.g., http://192.168.x.x:3100/mcp)
+  PMGR_MCP_TOKEN      Bearer token for PMGR_REMOTE_URL or pmgr mcp
+  PMGR_CONFIG_PATH    Config env file path (default: ~/.config/project-mgr/config.env)
 
 Examples:
   pmgr current --json
@@ -427,6 +451,782 @@ function outputProjects(
   else write(`${items.map(formatProjectOverview).join("\n")}\n`);
 }
 
+function outputNext(
+  items: OpenWorkItem[],
+  json: boolean,
+  write: (text: string) => void,
+): void {
+  if (json) output(items, true, write);
+  else
+    write(
+      items.length
+        ? items
+            .map(
+              (item) =>
+                `${item.project ?? "-"}\t${item.kind === "todo" ? item.uid : `${item.entryUid}#${item.stepIndex}`}\t${item.pinned ? "pinned" : "-"}\t${item.title}${item.kind === "todo" && item.dueAt ? ` [due ${item.dueAt}]` : ""}`,
+            )
+            .join("\n") + "\n"
+        : "No open work.\n",
+    );
+}
+
+function outputConvertedTodos(
+  todos: Todo[],
+  json: boolean,
+  write: (text: string) => void,
+): void {
+  if (json) output(todos, true, write);
+  else
+    write(
+      todos
+        .map(
+          (todo) =>
+            `${todo.uid}\t${todo.status}\t${todo.project}\t${todo.title}`,
+        )
+        .join("\n") + "\n",
+    );
+}
+
+function outputTodos(
+  todos: Todo[],
+  json: boolean,
+  write: (text: string) => void,
+): void {
+  if (json) output(todos, true, write);
+  else
+    write(
+      todos
+        .map(
+          (t) =>
+            `${t.uid}\t${t.status}\t${t.project ?? "-"}\t${t.title}${t.dueAt ? ` [due ${t.dueAt}]` : ""}`,
+        )
+        .join("\n") + "\n",
+    );
+}
+
+const MAX_CONFIG_FILE_BYTES = 65_536;
+const configAllowedKeys = new Set([
+  "PMGR_REMOTE_URL",
+  "PMGR_MCP_TOKEN",
+  "PMGR_MCP_MAX_RESPONSE_BYTES",
+  "PMGR_DB_PATH",
+]);
+const localOnlyActions = new Set(["import", "export", "migrate", "serve"]);
+
+type CliConfigEntries = Partial<
+  Record<
+    | "PMGR_REMOTE_URL"
+    | "PMGR_MCP_TOKEN"
+    | "PMGR_MCP_MAX_RESPONSE_BYTES"
+    | "PMGR_DB_PATH",
+    string
+  >
+>;
+
+type CliTarget =
+  | { mode: "local"; dbPath?: string }
+  | {
+      mode: "remote";
+      url: string;
+      token: string | null;
+      maxResponseBytes?: number;
+    };
+
+function defaultConfigPath(): string {
+  return resolve(homedir(), ".config", "project-mgr", "config.env");
+}
+
+function readErrnoCode(error: unknown): string {
+  const code =
+    error && typeof error === "object"
+      ? (error as { code?: unknown }).code
+      : undefined;
+  return typeof code === "string" && code ? code : "IO_ERROR";
+}
+
+export function readBoundedConfigBuffer(
+  fd: number,
+  configPath: string,
+  readChunk: typeof readSync = readSync,
+): Buffer {
+  let stat: ReturnType<typeof fstatSync>;
+  try {
+    stat = fstatSync(fd);
+  } catch (error) {
+    throw new ValidationError(
+      `Cannot read project-mgr config at ${configPath} (${readErrnoCode(error)})`,
+    );
+  }
+  if (!stat.isFile()) {
+    throw new ValidationError(
+      `Invalid project-mgr config at ${configPath}: not a regular file`,
+    );
+  }
+  if (stat.size > MAX_CONFIG_FILE_BYTES) {
+    throw new ValidationError(
+      `Invalid project-mgr config at ${configPath}: exceeds 64 KiB limit`,
+    );
+  }
+  const buffer = Buffer.allocUnsafe(MAX_CONFIG_FILE_BYTES + 1);
+  let total = 0;
+  while (total <= MAX_CONFIG_FILE_BYTES) {
+    let bytesRead: number;
+    try {
+      bytesRead = readChunk(
+        fd,
+        buffer,
+        total,
+        MAX_CONFIG_FILE_BYTES + 1 - total,
+        null,
+      );
+    } catch (error) {
+      throw new ValidationError(
+        `Cannot read project-mgr config at ${configPath} (${readErrnoCode(error)})`,
+      );
+    }
+    if (bytesRead === 0) break;
+    total += bytesRead;
+  }
+  if (total > MAX_CONFIG_FILE_BYTES) {
+    throw new ValidationError(
+      `Invalid project-mgr config at ${configPath}: exceeds 64 KiB limit`,
+    );
+  }
+  return buffer.subarray(0, total);
+}
+
+function parseConfigFileContent(
+  rawBytes: Buffer,
+  configPath: string,
+): CliConfigEntries {
+  let text: string;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true }).decode(rawBytes);
+  } catch {
+    throw new ValidationError(
+      `Invalid project-mgr config at ${configPath}: invalid UTF-8`,
+    );
+  }
+  const entries: CliConfigEntries = Object.create(null) as CliConfigEntries;
+  const lines = text.split(/\r?\n/);
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index];
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const lineNo = index + 1;
+    const eqIndex = line.indexOf("=");
+    if (eqIndex === -1) {
+      throw new ValidationError(
+        `Invalid project-mgr config at ${configPath} line ${lineNo}: missing '='`,
+      );
+    }
+    const key = line.slice(0, eqIndex).trim();
+    if (!key) {
+      throw new ValidationError(
+        `Invalid project-mgr config at ${configPath} line ${lineNo}: empty key`,
+      );
+    }
+    if (!configAllowedKeys.has(key)) {
+      throw new ValidationError(
+        `Invalid project-mgr config at ${configPath} line ${lineNo}: unknown key`,
+      );
+    }
+    const typedKey = key as keyof CliConfigEntries;
+    if (entries[typedKey] !== undefined) {
+      throw new ValidationError(
+        `Invalid project-mgr config at ${configPath} line ${lineNo}: duplicate key`,
+      );
+    }
+    const rawValue = line.slice(eqIndex + 1).trim();
+    let value: string;
+    if (rawValue.startsWith('"') || rawValue.startsWith("'")) {
+      const quote = rawValue[0];
+      if (rawValue.length < 2 || !rawValue.endsWith(quote)) {
+        throw new ValidationError(
+          `Invalid project-mgr config at ${configPath} line ${lineNo}: unclosed quote`,
+        );
+      }
+      value = rawValue.slice(1, -1);
+    } else {
+      value = rawValue;
+    }
+    if (!value.trim()) {
+      throw new ValidationError(
+        `Invalid project-mgr config at ${configPath} line ${lineNo}: empty value`,
+      );
+    }
+    entries[typedKey] = value;
+  }
+
+  if (
+    entries.PMGR_DB_PATH !== undefined &&
+    entries.PMGR_REMOTE_URL !== undefined
+  ) {
+    throw new ValidationError(
+      `Invalid project-mgr config at ${configPath}: cannot set both PMGR_DB_PATH and PMGR_REMOTE_URL`,
+    );
+  }
+  if (
+    entries.PMGR_REMOTE_URL === undefined &&
+    (entries.PMGR_MCP_TOKEN !== undefined ||
+      entries.PMGR_MCP_MAX_RESPONSE_BYTES !== undefined)
+  ) {
+    throw new ValidationError(
+      `Invalid project-mgr config at ${configPath}: PMGR_MCP_TOKEN and PMGR_MCP_MAX_RESPONSE_BYTES require PMGR_REMOTE_URL`,
+    );
+  }
+  if (entries.PMGR_DB_PATH !== undefined && !isAbsolute(entries.PMGR_DB_PATH)) {
+    throw new ValidationError(
+      `Invalid project-mgr config at ${configPath}: PMGR_DB_PATH must be an absolute path`,
+    );
+  }
+  return entries;
+}
+
+function loadConfigFile(
+  configPath: string,
+  required: boolean,
+): CliConfigEntries | null {
+  const openFlags =
+    constants.O_RDONLY |
+    /* c8 ignore next */ (constants.O_NONBLOCK ?? 0) |
+    /* c8 ignore next */ (constants.O_NOCTTY ?? 0);
+  let fd: number;
+  try {
+    fd = openSync(configPath, openFlags);
+  } catch (error) {
+    const code = readErrnoCode(error);
+    if (!required && code === "ENOENT") {
+      return null;
+    }
+    throw new ValidationError(
+      `Cannot read project-mgr config at ${configPath} (${code})`,
+    );
+  }
+  try {
+    const rawBytes = readBoundedConfigBuffer(fd, configPath);
+    return parseConfigFileContent(rawBytes, configPath);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function resolveCliTarget(): CliTarget {
+  const envDbPath = process.env.PMGR_DB_PATH;
+  const envRemoteUrl = process.env.PMGR_REMOTE_URL;
+  if (envDbPath !== undefined && envRemoteUrl !== undefined) {
+    throw new ValidationError(
+      "cannot set both PMGR_DB_PATH and PMGR_REMOTE_URL",
+    );
+  }
+  if (envDbPath !== undefined) {
+    return { mode: "local" };
+  }
+  if (envRemoteUrl !== undefined) {
+    if (!envRemoteUrl.trim()) {
+      throw new ValidationError("PMGR_REMOTE_URL must be a non-empty string");
+    }
+    validateRemoteUrl(envRemoteUrl);
+    const envToken = process.env.PMGR_MCP_TOKEN;
+    const envMaxRaw = process.env.PMGR_MCP_MAX_RESPONSE_BYTES;
+    return {
+      mode: "remote",
+      url: envRemoteUrl,
+      token: envToken !== undefined ? validateMcpToken(envToken, false) : null,
+      ...(envMaxRaw !== undefined
+        ? {
+            maxResponseBytes: parsePositiveIntSetting(
+              envMaxRaw,
+              "PMGR_MCP_MAX_RESPONSE_BYTES",
+            ),
+          }
+        : {}),
+    };
+  }
+
+  const envConfigPath = process.env.PMGR_CONFIG_PATH;
+  if (envConfigPath !== undefined && !envConfigPath.trim()) {
+    throw new ValidationError("PMGR_CONFIG_PATH must be a non-empty string");
+  }
+  const configPath =
+    envConfigPath !== undefined ? resolve(envConfigPath) : defaultConfigPath();
+  const config = loadConfigFile(configPath, envConfigPath !== undefined);
+  if (!config) {
+    return { mode: "local" };
+  }
+  if (config.PMGR_REMOTE_URL !== undefined) {
+    validateRemoteUrl(config.PMGR_REMOTE_URL);
+    return {
+      mode: "remote",
+      url: config.PMGR_REMOTE_URL,
+      token:
+        config.PMGR_MCP_TOKEN !== undefined
+          ? validateMcpToken(config.PMGR_MCP_TOKEN, false)
+          : null,
+      ...(config.PMGR_MCP_MAX_RESPONSE_BYTES !== undefined
+        ? {
+            maxResponseBytes: parsePositiveIntSetting(
+              config.PMGR_MCP_MAX_RESPONSE_BYTES,
+              "PMGR_MCP_MAX_RESPONSE_BYTES",
+            ),
+          }
+        : {}),
+    };
+  }
+  if (config.PMGR_DB_PATH !== undefined) {
+    return { mode: "local", dbPath: config.PMGR_DB_PATH };
+  }
+  return { mode: "local" };
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0;
+}
+
+function isNullableString(value: unknown): value is string | null {
+  return value === null || typeof value === "string";
+}
+
+function isProjectStatus(value: unknown): value is ProjectStatus {
+  return (
+    typeof value === "string" && (statuses as readonly string[]).includes(value)
+  );
+}
+
+function isStatusEntry(value: unknown): value is StatusEntry {
+  if (!isPlainObject(value)) return false;
+  return (
+    typeof value.id === "number" &&
+    Number.isInteger(value.id) &&
+    isNonEmptyString(value.uid) &&
+    isNonEmptyString(value.project) &&
+    isProjectStatus(value.status) &&
+    isNonEmptyString(value.summary) &&
+    isNonEmptyString(value.occurredAt) &&
+    (value.effectiveStatus === undefined ||
+      isProjectStatus(value.effectiveStatus)) &&
+    (value.completedBy === undefined ||
+      (isPlainObject(value.completedBy) &&
+        typeof value.completedBy.id === "number" &&
+        Number.isInteger(value.completedBy.id)))
+  );
+}
+
+function isOpenWorkItem(value: unknown): value is OpenWorkItem {
+  if (!isPlainObject(value)) return false;
+  if (!isNonEmptyString(value.title) || typeof value.pinned !== "boolean") {
+    return false;
+  }
+  if (value.kind === "todo") {
+    return (
+      isNonEmptyString(value.uid) &&
+      isNullableString(value.project) &&
+      isNullableString(value.entryUid) &&
+      isNullableString(value.startAt) &&
+      isNullableString(value.dueAt) &&
+      isNullableString(value.content) &&
+      (value.pinIndex === null ||
+        (typeof value.pinIndex === "number" &&
+          Number.isInteger(value.pinIndex))) &&
+      isNonEmptyString(value.createdAt)
+    );
+  }
+  if (value.kind === "legacy-step") {
+    return (
+      isNonEmptyString(value.project) &&
+      isNonEmptyString(value.entryUid) &&
+      typeof value.stepIndex === "number" &&
+      Number.isInteger(value.stepIndex) &&
+      value.stepIndex >= 0 &&
+      value.pinned === true &&
+      typeof value.pinIndex === "number" &&
+      Number.isInteger(value.pinIndex)
+    );
+  }
+  return false;
+}
+
+function isCurrentStatusEntry(value: unknown): value is CurrentStatusEntry {
+  if (!isStatusEntry(value) || !isProjectStatus(value.effectiveStatus)) {
+    return false;
+  }
+  const openWorkValue = (value as Record<string, unknown>).openWork;
+  return Array.isArray(openWorkValue) && openWorkValue.every(isOpenWorkItem);
+}
+
+function isProjectMetadata(value: unknown): value is ProjectMetadata {
+  if (!isPlainObject(value)) return false;
+  return (
+    isNonEmptyString(value.project) &&
+    typeof value.displayName === "string" &&
+    isNonEmptyString(value.createdAt) &&
+    (value.description === undefined ||
+      typeof value.description === "string") &&
+    (value.notes === undefined || typeof value.notes === "string")
+  );
+}
+
+function isProjectOverview(value: unknown): value is ProjectOverview {
+  if (!isProjectMetadata(value)) return false;
+  const latestStatus = (value as Record<string, unknown>).latestStatus;
+  return latestStatus === undefined || isStatusEntry(latestStatus);
+}
+
+function isTodo(value: unknown): value is Todo {
+  if (!isPlainObject(value)) return false;
+  return (
+    isNonEmptyString(value.uid) &&
+    isNonEmptyString(value.title) &&
+    (value.status === "open" ||
+      value.status === "completed" ||
+      value.status === "cancelled") &&
+    isNullableString(value.project) &&
+    isNullableString(value.entryUid) &&
+    isNullableString(value.startAt) &&
+    isNullableString(value.dueAt) &&
+    isNullableString(value.content) &&
+    isNonEmptyString(value.createdAt) &&
+    isNullableString(value.completedAt)
+  );
+}
+
+function isCompletionEvent(value: unknown): value is CompletionEvent {
+  if (!isPlainObject(value)) return false;
+  return (
+    isNonEmptyString(value.uid) &&
+    isNonEmptyString(value.targetUid) &&
+    isNonEmptyString(value.byUid) &&
+    isNullableString(value.previousUid) &&
+    (value.action === "complete" || value.action === "revoke") &&
+    isNonEmptyString(value.recordedAt) &&
+    typeof value.source === "string" &&
+    (sources as readonly string[]).includes(value.source)
+  );
+}
+
+function requireValid<T>(
+  guard: (value: unknown) => value is T,
+): (value: unknown) => T {
+  return (value: unknown): T => {
+    if (!guard(value)) {
+      throw new ValidationError("invalid remote response");
+    }
+    return value;
+  };
+}
+
+function requireValidArray<T>(
+  guard: (value: unknown) => value is T,
+): (value: unknown) => T[] {
+  return (value: unknown): T[] => {
+    if (!Array.isArray(value) || !value.every(guard)) {
+      throw new ValidationError("invalid remote response");
+    }
+    return value;
+  };
+}
+
+function definedArgs(
+  entries: Record<string, unknown>,
+): Record<string, unknown> {
+  const result: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(entries)) {
+    if (value !== undefined) result[key] = value;
+  }
+  return result;
+}
+
+async function runRemoteAction(
+  target: Extract<CliTarget, { mode: "remote" }>,
+  action: string,
+  flags: Flags,
+  json: boolean,
+  write: (text: string) => void,
+): Promise<void> {
+  if (localOnlyActions.has(action)) {
+    throw new ValidationError(
+      `${action} is a local-ledger command and cannot run in remote mode. Run it on the ledger host or set PMGR_DB_PATH to target a local SQLite database.`,
+    );
+  }
+  const invoke = <T>(
+    toolName: string,
+    args: Record<string, unknown>,
+    mutating: boolean,
+    validateResult: (value: unknown) => T,
+  ): Promise<T> =>
+    callRemoteMcpTool({
+      url: target.url,
+      token: target.token,
+      maxResponseBytes: target.maxResponseBytes,
+      toolName,
+      args: definedArgs(args),
+      mutating,
+      validateResult,
+    });
+
+  switch (action) {
+    case "next": {
+      const items = await invoke(
+        "list_open_work",
+        { project: stringFlag(flags, "project") },
+        false,
+        requireValidArray(isOpenWorkItem),
+      );
+      outputNext(items, json, write);
+      break;
+    }
+    case "todo-convert": {
+      const todos = await invoke(
+        "convert_next_step",
+        {
+          entry: stringFlag(flags, "entry"),
+          index:
+            flags.index !== undefined
+              ? numberFlag(flags, "index", 0)
+              : undefined,
+          project: stringFlag(flags, "project"),
+          ...(flags.all === true ? { all: true } : {}),
+        },
+        true,
+        requireValidArray(isTodo),
+      );
+      outputConvertedTodos(todos, json, write);
+      break;
+    }
+    case "todo-add": {
+      const todo = await invoke(
+        "create_todo",
+        {
+          title: stringFlag(flags, "title", true),
+          project: stringFlag(flags, "project"),
+          entryUid: stringFlag(flags, "entry"),
+          content: stringFlag(flags, "content"),
+          startAt: stringFlag(flags, "start-at"),
+          dueAt: stringFlag(flags, "due-at"),
+        },
+        true,
+        requireValid(isTodo),
+      );
+      output(todo, json, write);
+      break;
+    }
+    case "todos": {
+      const status = stringFlag(flags, "status");
+      if (
+        status !== undefined &&
+        status !== "open" &&
+        status !== "completed" &&
+        status !== "cancelled"
+      ) {
+        throw new ValidationError(
+          "--status must be open, completed, or cancelled",
+        );
+      }
+      const todos = await invoke(
+        "list_todos",
+        { project: stringFlag(flags, "project"), status },
+        false,
+        requireValidArray(isTodo),
+      );
+      outputTodos(todos, json, write);
+      break;
+    }
+    case "todo-update": {
+      const todo = await invoke(
+        "update_todo",
+        {
+          uid: stringFlag(flags, "uid", true),
+          title: stringFlag(flags, "title"),
+          content: nullableTodoFlag(flags, "content"),
+          startAt: nullableTodoFlag(flags, "start-at"),
+          dueAt: nullableTodoFlag(flags, "due-at"),
+          status: stringFlag(flags, "status"),
+          project: stringFlag(flags, "project"),
+        },
+        true,
+        requireValid(isTodo),
+      );
+      output(todo, json, write);
+      break;
+    }
+    case "add": {
+      const project = stringFlag(flags, "project", true) as string;
+      const summary = stringFlag(flags, "summary", true) as string;
+      if (flags.description !== undefined || flags.notes !== undefined) {
+        throw new ValidationError(
+          "--description and --notes are not supported on pmgr add in remote mode; use pmgr set-project instead",
+        );
+      }
+      const next = listFlag(flags, "next");
+      const nextTodo = listFlag(flags, "next-todo");
+      if (next.length > 0 && nextTodo.length > 0) {
+        throw new ValidationError("cannot combine --next and --next-todo");
+      }
+      const rawStatus = stringFlag(flags, "status");
+      const status =
+        rawStatus === undefined
+          ? "completed"
+          : rawStatus.trim().toLowerCase() === "done"
+            ? "completed"
+            : rawStatus;
+      const entry = await invoke(
+        "add_status",
+        {
+          project,
+          status,
+          summary,
+          progress: stringFlag(flags, "progress"),
+          blockers: listFlag(flags, "blocker"),
+          nextSteps: nextTodo.length > 0 ? undefined : next,
+          nextTodoUids: nextTodo.length > 0 ? nextTodo : undefined,
+          nextMode: flags["replace-next"] === true ? "replace" : "carry",
+          doneTodoUids: listFlag(flags, "done-todo"),
+          cancelTodoUids: listFlag(flags, "cancel-todo"),
+          decisions: listFlag(flags, "decision"),
+          tags: listFlag(flags, "tag"),
+          occurredAt: stringFlag(flags, "at"),
+          source: stringFlag(flags, "source") ?? "human",
+          externalRef: stringFlag(flags, "external-ref"),
+          completes: listFlag(flags, "completes"),
+        },
+        true,
+        (value: unknown): StatusEntry => {
+          if (
+            !isPlainObject(value) ||
+            !isStatusEntry(value.entry) ||
+            typeof value.inserted !== "boolean"
+          ) {
+            throw new ValidationError("invalid remote response");
+          }
+          return value.entry;
+        },
+      );
+      output(entry, json, write);
+      break;
+    }
+    case "complete":
+    case "revoke-completion": {
+      const entry = stringFlag(flags, "entry", true) as string;
+      const by = stringFlag(flags, "by", true) as string;
+      const reason =
+        action === "revoke-completion"
+          ? stringFlag(flags, "reason", true)
+          : stringFlag(flags, "reason");
+      const event = await invoke(
+        action === "complete" ? "complete_entry" : "revoke_completion",
+        {
+          entry,
+          by,
+          reason,
+          source: stringFlag(flags, "source") ?? "human",
+        },
+        true,
+        requireValid(isCompletionEvent),
+      );
+      output(event, json, write);
+      break;
+    }
+    case "current": {
+      const entries = await invoke(
+        "get_current",
+        { project: stringFlag(flags, "project") },
+        false,
+        requireValidArray(isCurrentStatusEntry),
+      );
+      output(entries, json, write);
+      break;
+    }
+    case "projects":
+    case "list": {
+      const projects = await invoke(
+        "list_projects",
+        { query: stringFlag(flags, "query") },
+        false,
+        requireValidArray(isProjectOverview),
+      );
+      outputProjects(projects, json, write);
+      break;
+    }
+    case "set-project": {
+      const project = stringFlag(flags, "project", true) as string;
+      const displayName = stringFlag(flags, "display-name");
+      let description: string | null | undefined = undefined;
+      if (flags["clear-description"] === true) {
+        if (flags.description !== undefined) {
+          throw new ValidationError(
+            "cannot specify both --description and --clear-description",
+          );
+        }
+        description = null;
+      } else if (flags.description !== undefined) {
+        description = stringFlag(flags, "description");
+      }
+      let notes: string | null | undefined = undefined;
+      if (flags["clear-notes"] === true) {
+        if (flags.notes !== undefined) {
+          throw new ValidationError(
+            "cannot specify both --notes and --clear-notes",
+          );
+        }
+        notes = null;
+      } else if (flags.notes !== undefined) {
+        notes = stringFlag(flags, "notes");
+      }
+      const metadata = await invoke(
+        "set_project",
+        { project, displayName, description, notes },
+        true,
+        requireValid(isProjectMetadata),
+      );
+      output(metadata, json, write);
+      break;
+    }
+    case "history": {
+      const sinceRaw = stringFlag(flags, "since");
+      const untilRaw = stringFlag(flags, "until");
+      const entries = await invoke(
+        "get_history",
+        {
+          project: stringFlag(flags, "project"),
+          since:
+            sinceRaw !== undefined ? parseTime(sinceRaw, "since") : undefined,
+          until:
+            untilRaw !== undefined ? parseTime(untilRaw, "until") : undefined,
+          limit: numberFlag(flags, "limit", 100),
+          offset: numberFlag(flags, "offset", 0),
+        },
+        false,
+        requireValidArray(isStatusEntry),
+      );
+      output(entries, json, write);
+      break;
+    }
+    case "at": {
+      const entry = await invoke(
+        "get_status_at",
+        {
+          project: stringFlag(flags, "project", true),
+          at: parseTime(stringFlag(flags, "at", true), "at"),
+        },
+        false,
+        (value: unknown): StatusEntry | null => {
+          if (value === null) return null;
+          if (!isStatusEntry(value)) {
+            throw new ValidationError("invalid remote response");
+          }
+          return value;
+        },
+      );
+      output(entry, json, write);
+      break;
+    }
+  }
+}
+
 function imported(file: string): unknown[] {
   if (!file) throw new ValidationError("import file is required");
   const content = readFileSync(file, "utf8").trim();
@@ -509,27 +1309,20 @@ export function run(
     }
     return runMcpStdio({ init: flags.init === true });
   }
+  const target = resolveCliTarget();
+  if (target.mode === "remote") {
+    return runRemoteAction(target, action, flags, json, write);
+  }
   const db = readOnlyActions.has(action)
-    ? openLedger(undefined, { readonly: true })
+    ? openLedger(target.dbPath, { readonly: true })
     : action === "migrate"
-      ? openLedger(undefined, { mustExist: true, allowMigrate: true })
-      : openLedger();
+      ? openLedger(target.dbPath, { mustExist: true, allowMigrate: true })
+      : openLedger(target.dbPath);
   try {
     switch (action) {
       case "next": {
         const items = openWork(db, stringFlag(flags, "project"));
-        if (json) output(items, true, write);
-        else
-          write(
-            items.length
-              ? items
-                  .map(
-                    (item) =>
-                      `${item.project ?? "-"}\t${item.kind === "todo" ? item.uid : `${item.entryUid}#${item.stepIndex}`}\t${item.pinned ? "pinned" : "-"}\t${item.title}${item.kind === "todo" && item.dueAt ? ` [due ${item.dueAt}]` : ""}`,
-                  )
-                  .join("\n") + "\n"
-              : "No open work.\n",
-          );
+        outputNext(items, json, write);
         break;
       }
       case "todo-convert": {
@@ -543,16 +1336,7 @@ export function run(
           project,
           all: flags.all === true,
         });
-        if (json) output(todos, true, write);
-        else
-          write(
-            todos
-              .map(
-                (todo) =>
-                  `${todo.uid}\t${todo.status}\t${todo.project}\t${todo.title}`,
-              )
-              .join("\n") + "\n",
-          );
+        outputConvertedTodos(todos, json, write);
         break;
       }
       case "todo-add":
@@ -587,16 +1371,7 @@ export function run(
             ? {}
             : { status: status as "open" | "completed" | "cancelled" },
         );
-        if (json) output(todos, true, write);
-        else
-          write(
-            todos
-              .map(
-                (t) =>
-                  `${t.uid}\t${t.status}\t${t.project ?? "-"}\t${t.title}${t.dueAt ? ` [due ${t.dueAt}]` : ""}`,
-              )
-              .join("\n") + "\n",
-          );
+        outputTodos(todos, json, write);
         break;
       }
       case "todo-update":
@@ -780,7 +1555,7 @@ export function run(
       }
 
       case "migrate": {
-        const dbPath = databasePath();
+        const dbPath = databasePath(target.dbPath);
         if (json)
           output(
             { dbPath, schemaVersion: CURRENT_SCHEMA_VERSION },

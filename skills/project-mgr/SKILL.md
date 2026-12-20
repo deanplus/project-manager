@@ -1,25 +1,34 @@
 ---
 name: project-mgr
-description: Manage project status with the local-first project-mgr CLI. Use when an AI agent needs to add an append-only project update, set project descriptions/notes, list or fuzzy-search projects, start the local Web Dashboard, import status records, query current or historical project state, or export a status ledger. When one effort contains multiple sub-projects, ask whether they share one project name or should be distinguished with tags.
+description: Manage project status with the project-mgr CLI (local SQLite or remote HTTP server via config). Use when an AI agent needs to add an append-only project update, set project descriptions/notes, list or fuzzy-search projects, start the local Web Dashboard, import status records, query current or historical project state, or export a status ledger. When one effort contains multiple sub-projects, ask whether they share one project name or should be distinguished with tags.
 ---
 
 # project-mgr
 
-## Interface selection (MCP vs. local CLI)
+## Interface selection (CLI-first vs. MCP)
 
-1. **MCP mode (preferred when a `project-mgr` MCP server is connected)**: If your client exposes the `project-mgr` MCP tools (`list_projects`, `get_current`, `list_open_work`, `list_todos`, `get_history`, `get_status_at`, `get_entry`, `set_project`, `add_status`, `create_todo`, `update_todo`, `convert_next_step`, `complete_entry`, `revoke_completion`), use those MCP tools directly instead of running local `pmgr` CLI commands—especially on remote clients whose authoritative ledger lives on another host (such as a Mac mini over LAN).
+1. **CLI mode (`pmgr`, primary for all shell-capable agents — local or remote)**: Prefer an installed `pmgr` CLI regardless of whether the authoritative ledger is on this machine or on a remote host (such as a Mac mini running `pmgr mcp --http`).
+   - Locate `pmgr` with `command -v pmgr` and inspect its version/help (`pmgr --version`, `pmgr --help`) without opening the ledger. Older installed releases (< 0.6.x remote CLI support) may not support `config.env` / `PMGR_REMOTE_URL` or help/version flags; verify the installed build before relying on remote CLI mode.
+   - **Target resolution** (for all 13 standard read/write commands):
+     1. Explicit environment override: `PMGR_DB_PATH` (local SQLite, ignores `config.env`) or `PMGR_REMOTE_URL` (remote `pmgr mcp --http` endpoint, paired strictly with `PMGR_MCP_TOKEN` from the environment). Setting both `PMGR_DB_PATH` and `PMGR_REMOTE_URL` fails closed.
+     2. Central config file: `~/.config/project-mgr/config.env` (`chmod 600`, overrideable via `PMGR_CONFIG_PATH`). Supports `PMGR_REMOTE_URL` + `PMGR_MCP_TOKEN` (and optional `PMGR_MCP_MAX_RESPONSE_BYTES`) for remote mode, or an absolute `PMGR_DB_PATH` for local mode. URL and token are strictly bound to the same source (`config.env` never borrows an ambient `PMGR_MCP_TOKEN`, and env `PMGR_REMOTE_URL` never borrows a token from `config.env`).
+     3. Default local SQLite: `~/.local/share/project-mgr/project-mgr.sqlite` when no env override or config file selects another target.
+   - **Remote mode boundaries**: `add --description` and `add --notes` are rejected in remote mode (use `pmgr set-project` separately to keep writes atomic). Host-local ledger commands (`import`, `export`, `migrate`, `serve`) fail closed in remote mode; run them on the ledger host or target a local SQLite file with `PMGR_DB_PATH`.
+   - In a source checkout, use `pnpm pmgr` only when local dependencies are already installed and the package manager is available without downloading it.
+2. **MCP mode (for clients without shell/CLI access)**: In sandboxed desktop clients that cannot run local CLI commands (such as macOS Gemini App), use the connected `project-mgr` MCP tools (`list_projects`, `get_current`, `list_open_work`, `list_todos`, `get_history`, `get_status_at`, `get_entry`, `set_project`, `add_status`, `create_todo`, `update_todo`, `convert_next_step`, `complete_entry`, `revoke_completion`).
    - Quick CLI-to-MCP mapping: `pmgr next` → `list_open_work`, `pmgr current` → `get_current`, `pmgr projects`/`list` → `list_projects`, `pmgr todos` → `list_todos`, `pmgr history` → `get_history`, `pmgr at` → `get_status_at`, `pmgr set-project` → `set_project`, `pmgr add` → `add_status`, `pmgr todo-add` → `create_todo`, `pmgr todo-update` → `update_todo`, `pmgr todo-convert` → `convert_next_step`, `pmgr complete` → `complete_entry`, `pmgr revoke-completion` → `revoke_completion`.
    - Apply the exact same reconcile-before-write workflow (`list_open_work` → `add_status` → `list_open_work`) and conservative uncertain-outcome recovery (`get_current` + `list_todos` + complete paged `get_history`) via MCP tools.
-2. **Local CLI mode (on the host owning the SQLite file)**: Prefer an installed `pmgr`: locate it with `command -v pmgr` and check the installed package metadata/documentation for the required version and capabilities. This source revision supports `-h` / `--help`, `help [command]`, and `-v` / `-V` / `--version` / `version` without opening the database. Older installed releases may not support these flags; inspect their package metadata instead. In a source checkout, use `pnpm pmgr` only when the local dependencies are already installed and the package manager is available without downloading it. Bulk `import`, `export`, `migrate`, and `serve` remain local CLI operations on the ledger host.
 
 Do not automatically install or upgrade dependencies, or fall back to `npx` / `npm exec`. If no usable CLI is available, report the missing executable, dependency, or capability and the setup needed. Perform installation or upgrades only when the user authorizes that setup.
 
-Completion links and version-2 exports require project-mgr 0.3.0 or later. This skill is updated through Git and has no independent release version.
+Completion links and version-2 exports require project-mgr 0.3.0 or later. Native CLI remote mode (`config.env` / `PMGR_REMOTE_URL`) requires a build with CLI remote support. This skill is updated through Git and has no independent release version.
 
-## Database safety
+## Database & remote target safety
 
-- Read `PMGR_DB_PATH` before operating. If unset, the CLI uses `~/.local/share/project-mgr/project-mgr.sqlite`.
-- For exploratory or test work, set `PMGR_DB_PATH` to a dedicated absolute SQLite path for every command. Do not use `:memory:` when more than one CLI invocation must share data.
+- Check whether `PMGR_DB_PATH`, `PMGR_REMOTE_URL`, or `PMGR_CONFIG_PATH` is set in the shell environment before operating so an inherited override does not silently redirect commands to the wrong ledger. If unset, `pmgr` checks `~/.config/project-mgr/config.env` and otherwise uses `~/.local/share/project-mgr/project-mgr.sqlite`.
+- For exploratory or test work, set `PMGR_DB_PATH` to a dedicated absolute SQLite path (and ensure `PMGR_REMOTE_URL` is unset) for every command; explicit `PMGR_DB_PATH` bypasses `~/.config/project-mgr/config.env`. Do not use `:memory:` when more than one CLI invocation must share data.
+- In remote mode, `pmgr` never auto-retries a dispatched write (`add`, `set-project`, `todo-add`, `todo-update`, `todo-convert`, `complete`, `revoke-completion`). If an error reports an uncertain write outcome, read back `pmgr current`, `pmgr todos` / `pmgr next`, and complete paged `pmgr history` before retrying.
+- Never read, print, or commit `~/.config/project-mgr/config.env`, `PMGR_MCP_TOKEN`, or `.env` secrets. Keep `config.env` mode `0600` and use plaintext HTTP only on a trusted private LAN or behind TLS/Tailscale.
 - Read-only CLI commands (`next`, `current`, `todos`, `projects`, `list`, `history`, `at`, `export`) open file-backed databases in SQLite read-only mode (`readonly: true, fileMustExist: true`) without creating a missing ledger or running migrations. Missing, empty (0 bytes), and older schema version (< 6) errors identify the resolved path. Missing and empty file errors also identify the path source (`PMGR_DB_PATH` or default `$HOME`). SQLite databases in WAL mode may require access to existing WAL/shared-memory sidecar files or permission to create them in the parent directory, even for read-only queries. Run `pmgr migrate` with write access to upgrade an existing older ledger without adding business records. Write commands still require write access to the database file and its parent directory.
 - On a permission or read-only database error, report the command, resolved database path, and error without exposing credentials. Use the environment's approved permission mechanism when available; otherwise report the blocked operation. Do not reinstall the CLI, change permissions, or silently switch to another database to work around the error. Change the ledger location only when the user requests it.
 - Query before writing. `add` appends a snapshot; it does not edit the previous one. Read back the affected state after writing and report success only when verified. If a write's outcome is uncertain, query before retrying to avoid duplicates.
@@ -214,7 +223,7 @@ not close Todos. The domain API defaults to replace; imports remain strict.
 Legacy strings appear as `legacy-step` items until explicitly converted with
 `pmgr todo-convert --project P --json`, or `--entry <id-or-uid> --index <n>`.
 `--all` converts every current legacy source only when the user requests it;
-back up first with `pmgr export --format json > backup.json`. Conversion is
+back up first with `pmgr export --format json > backup.json` (in remote mode, run that backup on the ledger host before running `pmgr todo-convert --all`). Conversion is
 idempotent and appends no snapshot. A plain `add` preserves partially converted
 legacy strings; new next work requires conversion or `--replace-next`.
 Once fully converted, the next carry-mode `add` pins the open converted Todos

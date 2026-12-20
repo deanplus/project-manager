@@ -39,7 +39,7 @@ The repository includes the `project-mgr` skill, shown as **project-mgr** in ski
 npx skills add deanplus/project-manager
 ```
 
-The installer detects supported agents and asks where to install the skill. No separate `project-mgr` installation is required: the skill runs the CLI through `npx`. Restart or reload the selected agent after installation.
+The installer detects supported agents and asks where to install the skill. Install the `pmgr` CLI (globally via `npm install --global project-mgr` or from a local build) so agents can invoke `pmgr` directly without automatic `npx` downloads. Restart or reload the selected agent after installation.
 
 ### Invoke the skill
 
@@ -568,3 +568,23 @@ Security and protocol contract:
 ```
 
 `pmgr mcp --remote` specifically targets JSON-response Streamable HTTP servers (`pmgr mcp --http`, not SSE-streaming servers), disables HTTP redirects, validates JSON-RPC 2.0 envelopes strictly, and transparently recovers once from server-confirmed `404` expired-session responses (never auto-retrying timeouts or `5xx` errors).
+
+### Native CLI remote mode (`~/.config/project-mgr/config.env` or `PMGR_REMOTE_URL`)
+
+For shell-capable agents, Agent Skills, scripts, and terminals, standard `pmgr` commands (`current`, `history`, `next`, `todos`, `projects`, `list`, `at`, `set-project`, `add`, `todo-add`, `todo-update`, `todo-convert`, `complete`, `revoke-completion`) can talk directly to a remote `pmgr mcp --http` server without configuring MCP in each client.
+
+Create a `0600` config file at `~/.config/project-mgr/config.env` (overrideable via `PMGR_CONFIG_PATH`):
+
+```dotenv
+PMGR_REMOTE_URL=http://192.168.x.x:3100/mcp
+PMGR_MCP_TOKEN=<literal-64-hex-token>
+```
+
+You can also point `config.env` to a local SQLite ledger with an absolute `PMGR_DB_PATH=/absolute/path/to/project-mgr.sqlite`, or override per-command via environment variables (`PMGR_DB_PATH` for local SQLite, or `PMGR_REMOTE_URL` + `PMGR_MCP_TOKEN` for remote).
+
+Rules and boundaries:
+
+- **Precedence & strict credential binding**: Setting both `PMGR_DB_PATH` and `PMGR_REMOTE_URL` fails closed. Explicit `PMGR_DB_PATH` bypasses `config.env` (keeping isolated test runs deterministic). `PMGR_REMOTE_URL` and `PMGR_MCP_TOKEN` are strictly bound to the same source (`config.env` never attaches an ambient `PMGR_MCP_TOKEN`, and env `PMGR_REMOTE_URL` never reads a token from `config.env`).
+- **Fail-closed config loading**: Config files must be regular files (<= 64 KiB, valid UTF-8, allowed keys `PMGR_REMOTE_URL`, `PMGR_MCP_TOKEN`, `PMGR_MCP_MAX_RESPONSE_BYTES`, `PMGR_DB_PATH`, no duplicate or unknown keys, no relative `PMGR_DB_PATH`). Keep permissions `0600` and use plaintext HTTP only on a trusted private LAN or behind TLS/Tailscale.
+- **No automatic write retries**: Each remote CLI command opens a short-lived MCP session, runs the tool call once, validates required response fields, and deletes the session on exit. Pre-execution rejections (`401`/`403`/`413`/validation errors) fail cleanly; post-dispatch transport/5xx/malformed errors on writes report an uncertain write outcome without retrying.
+- **Remote boundaries**: `add --description` and `add --notes` are rejected in remote mode (use `pmgr set-project` separately to preserve atomicity). Remote `--project` filters apply canonical slug validation, and request bodies are bounded by the server's 128 KiB MCP limit. Host-local commands (`import`, `export`, `migrate`, `serve`) fail closed in remote mode; run them on the ledger host or set `PMGR_DB_PATH`. `pmgr --help`, `pmgr --version`, and `pmgr mcp` do not read `config.env`.
