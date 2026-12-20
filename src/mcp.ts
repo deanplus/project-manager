@@ -2158,15 +2158,42 @@ export function runMcpRemote(options: McpRemoteOptions): Promise<void> {
     });
   };
 
+  const describeTransportError = (prefix: string, error: unknown): string => {
+    if (error instanceof ValidationError) return error.message;
+    const codes: string[] = [];
+    const seen = new Set<unknown>();
+    let cur: unknown = error;
+    while (
+      cur &&
+      typeof cur === "object" &&
+      !seen.has(cur) &&
+      codes.length < 4
+    ) {
+      seen.add(cur);
+      const rec = cur as {
+        code?: unknown;
+        syscall?: unknown;
+        cause?: unknown;
+      };
+      if (typeof rec.code === "string" && rec.code) codes.push(rec.code);
+      if (typeof rec.syscall === "string" && rec.syscall)
+        codes.push(rec.syscall);
+      cur = rec.cause;
+    }
+    if (codes.length > 0) return `${prefix} (${codes.join(" / ")})`;
+    if (error instanceof Error && error.name)
+      return `${prefix} (${error.name})`;
+    return prefix;
+  };
+
   const emitFailure = async (
     classification: OutgoingPayloadClass,
     message: string,
   ): Promise<void> => {
+    errorOutput.write(`project-mgr MCP remote bridge: ${message}\n`);
     const errPayload = formatBridgeError(classification, message);
     if (errPayload !== null) {
       await writeStdout(errPayload);
-    } else {
-      errorOutput.write(`project-mgr MCP remote bridge: ${message}\n`);
     }
   };
 
@@ -2271,10 +2298,10 @@ export function runMcpRemote(options: McpRemoteOptions): Promise<void> {
         await writeStdout(outcome.body);
       } catch (error) {
         await deleteSessionBestEffort(newSid, null);
-        const detail =
-          error instanceof ValidationError
-            ? error.message
-            : "Remote MCP initialize transport error";
+        const detail = describeTransportError(
+          "Remote MCP initialize transport error",
+          error,
+        );
         await emitFailure(classification, detail);
       }
       return;
@@ -2404,10 +2431,10 @@ export function runMcpRemote(options: McpRemoteOptions): Promise<void> {
         return { kind: "done" };
       } catch (error) {
         await clearFailedHandshake();
-        const detail =
-          error instanceof ValidationError
-            ? error.message
-            : "Remote MCP transport error";
+        const detail = describeTransportError(
+          "Remote MCP transport error",
+          error,
+        );
         await emitFailure(classification, detail);
         return { kind: "done" };
       }

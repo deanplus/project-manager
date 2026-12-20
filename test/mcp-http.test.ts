@@ -2088,3 +2088,79 @@ test("bridge shutdown interrupts a pending 404 recovery and normal EOF flushes s
     input.destroy();
   }
 });
+
+test("remote bridge logs safe transport error codes to stderr without leaking secrets or arbitrary messages", async () => {
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const errorOutput = new PassThrough();
+  const out: Array<{ id: number; error: { code: number; message: string } }> =
+    [];
+  let errText = "";
+  output.on("data", (c) => {
+    for (const line of c.toString("utf8").split("\n")) {
+      if (line.trim()) out.push(JSON.parse(line));
+    }
+  });
+  errorOutput.on("data", (c) => {
+    errText += c.toString("utf8");
+  });
+
+  let call = 0;
+  const done = runMcpRemote({
+    url: "http://127.0.0.1:3100/mcp",
+    token: VALID_TOKEN,
+    input,
+    output,
+    errorOutput,
+    fetchImpl: async () => {
+      call += 1;
+      if (call === 1) {
+        const inner = Object.assign(
+          new Error("connect EHOSTUNREACH 192.168.31.52:3100"),
+          {
+            code: "EHOSTUNREACH",
+            syscall: "connect",
+          },
+        );
+        throw new TypeError("fetch failed", { cause: inner });
+      }
+      if (call === 2) {
+        const circular: { code: string; cause?: unknown } = { code: "EPERM" };
+        circular.cause = circular;
+        throw circular;
+      }
+      if (call === 3) {
+        throw new TypeError("secret-token-should-not-leak");
+      }
+      throw "raw-non-error-secret";
+    },
+  });
+
+  input.write(`${JSON.stringify(makeInitPayload(1))}\n`);
+  input.write(`${JSON.stringify(makeInitPayload(2))}\n`);
+  input.write(`${JSON.stringify(makeInitPayload(3))}\n`);
+  input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 4, method: "ping" })}\n`);
+  input.end();
+  await done;
+
+  assert.equal(out.length, 4);
+  assert.equal(
+    out[0].error.message,
+    "Remote MCP initialize transport error (EHOSTUNREACH / connect)",
+  );
+  assert.equal(
+    out[1].error.message,
+    "Remote MCP initialize transport error (EPERM)",
+  );
+  assert.equal(
+    out[2].error.message,
+    "Remote MCP initialize transport error (TypeError)",
+  );
+  assert.equal(out[3].error.message, "Remote MCP transport error");
+  assert.match(errText, /EHOSTUNREACH \/ connect/);
+  assert.match(errText, /\(EPERM\)/);
+  assert.match(errText, /\(TypeError\)/);
+  assert.doesNotMatch(errText, /secret-token-should-not-leak/);
+  assert.doesNotMatch(errText, /raw-non-error-secret/);
+  assert.doesNotMatch(errText, new RegExp(VALID_TOKEN));
+});
