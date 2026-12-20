@@ -455,9 +455,11 @@ migration 6 增加可空列，不做推断回填。portable v5 要求三个元�
 
 **已知限制 L3：** refs 格式快照不保存原始 Todo 标题，`history.nextTodos` 会解析为编辑后的文案；legacy `nextSteps` 仍保留原字符串。改名后，用旧文案做固定 UID 的领域文本重试会失败；用当前文案可能返回已存快照且 `inserted: false`。两条路径都不改数据。CLI 写入不传固定 UID；`--external-ref` 重放不受影响。稳定重试请优先用 UID 引用。
 
-## 只读防呆、`pmgr migrate` 与本地 stdio MCP（`pmgr mcp`）
+## 只读防呆、`pmgr migrate` 与 MCP（`pmgr mcp`）
 
 只读 CLI 命令（`next`、`current`、`todos`、`projects`、`list`、`history`、`at`、`export`）现在以 SQLite 只读模式打开磁盘数据库（`readonly: true, fileMustExist: true`），不会在文件不存在时静默新建空库，也不会触发 schema 写入迁移。若目标库不存在、为空文件（0 字节）或版本低于 6，会直接报错并打印解析后的绝对路径。文件不存在或为零字节时还会打印路径来源（`PMGR_DB_PATH` 或默认 `$HOME`）。SQLite 数据库采用 WAL 模式时，即使只读查询也可能需要访问已有的 WAL 和共享内存文件，或具备在父目录创建这些文件的权限。旧版账本可通过 `pmgr migrate [--json]` 原地升级，无需写入业务记录。
+
+### 本地 stdio MCP（`pmgr mcp --stdio`）
 
 支持本地 stdio MCP 的桌面客户端（例如 macOS Gemini App 的「自定义 > 关联应用 > + 自定义 > 本地 MCP」）可直接通过绝对路径启动：
 
@@ -466,3 +468,34 @@ migration 6 增加可空列，不做推断回填。portable v5 要求三个元�
 ```
 
 请在客户端环境变量中显式配置 `PMGR_DB_PATH`，避免因沙箱重定向 `$HOME` 读错账本。默认情况下，目标库不存在或需要迁移时 `pmgr mcp` 会直接拒绝启动；仅在有意初始化新测试库时传 `--init`。14 个 MCP 工具与 CLI 共享同一套领域校验和 SQLite 事务实现，其中 `add_status` 强制显式传入 `status` 并返回 `{ entry, inserted }`。
+
+### Streamable HTTP MCP（`pmgr mcp --http`）与内置远端桥接（`pmgr mcp --remote`）
+
+如需在局域网主机（例如 Mac mini）上集中托管唯一权威账本，可启动零额外依赖的 Streamable HTTP MCP 服务（提供 `POST /mcp`、`DELETE /mcp` 与轻量存活探针 `GET /health`）：
+
+```sh
+# 先生成真实随机 Token（Node 的 --env-file 不执行 Shell 命令替换）
+openssl rand -hex 32
+
+# 写入权限为 0600 的配置文件（例如 ~/.config/project-mgr/mcp.env）：
+# PMGR_DB_PATH=/Users/<user>/.local/share/project-mgr/project-mgr.sqlite
+# PMGR_MCP_HOST=192.168.x.x
+# PMGR_MCP_PORT=3100
+# PMGR_MCP_TOKEN=<64位十六进制随机Token>
+
+/absolute/path/to/node --env-file=/Users/<user>/.config/project-mgr/mcp.env \
+  /absolute/path/to/project-mgr/dist/cli.js mcp --http
+```
+
+安全与协议约定：
+
+- **默认监听与鉴权**：默认绑定 `127.0.0.1:3100`（支持 `--host` / `PMGR_MCP_HOST`、`--port` / `PMGR_MCP_PORT`）。绑定任意非 loopback 地址时，必须提供至少 32 位可见非空白 ASCII 字符的 `PMGR_MCP_TOKEN` 且数据库不能为 `:memory:`，否则拒绝启动。静态 Bearer Token 为私有部署约定（非 MCP OAuth 2.1）；明文 HTTP 仅适用于可信家庭内网，跨网访问请配合 TLS 或 Tailscale。
+- **协议与防护**：HTTP 仅协商 `2025-11-25`、`2025-06-18`、`2025-03-26`（`2024-11-05` 仅限 stdio）；`GET /mcp` 返回 `405`（`Allow: POST, DELETE`）；带浏览器 `Origin` 头的 `/mcp` 请求返回 `403`；`GET /health` 仅执行轻量 `SELECT 1` 存活检查，不泄露数据库路径或计数。
+- **内置 stdio 远端桥接**：仅支持本地 stdio MCP 的客户端（如 macOS Gemini App）无需第三方 `mcp-remote`，也不需要本机有 SQLite 数据库：
+
+```sh
+# 环境变量配置 PMGR_MCP_TOKEN=<Token>（可选 PMGR_MCP_MAX_RESPONSE_BYTES，默认 16 MiB）
+/absolute/path/to/node /absolute/path/to/project-mgr/dist/cli.js mcp --remote http://192.168.x.x:3100/mcp
+```
+
+`pmgr mcp --remote` 面向 JSON 响应模式的 Streamable HTTP 服务端（`pmgr mcp --http`，非 SSE 流式服务端），禁用 HTTP 重定向，严格校验 JSON-RPC 2.0 响应结构与请求 ID，仅在服务端返回 `404`（确认会话过期且未执行工具）时自动重初始化并重试一次，绝不对超时或 `5xx` 自动重试写操作。

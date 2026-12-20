@@ -867,7 +867,10 @@ test("runMcpStdio handles framing, chunking, oversized lines, stderr diagnostics
       helpOut += chunk;
     });
     assert.match(helpOut, /Usage: pmgr mcp/);
-    assert.throws(() => run(["mcp", "--json"]), /unknown flag/);
+    assert.throws(
+      () => run(["mcp", "--json"]),
+      /only supported with mcp --http/,
+    );
     assert.throws(() => run(["mcp"]), /Ledger database not found/);
 
     // 4. Real child-process CLI stdio test (`pmgr mcp --stdio --init`)

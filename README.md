@@ -524,14 +524,47 @@ old title fails; matching the edited title can return the stored snapshot with
 `inserted: false`. Neither writes data. CLI writes use no fixed UID and
 `--external-ref` replays remain unchanged. Use UID references for stable retries.
 
-## Read-only guard, `pmgr migrate`, and stdio MCP (`pmgr mcp`)
+## Read-only guard, `pmgr migrate`, and MCP (`pmgr mcp`)
 
 Read-only CLI commands (`next`, `current`, `todos`, `projects`, `list`, `history`, `at`, `export`) open file-backed databases in SQLite read-only mode (`readonly: true, fileMustExist: true`) without creating a missing ledger or running migrations. Missing, empty (0 bytes), and older schema version (< 6) errors identify the resolved path. Missing and empty file errors also identify the path source (`PMGR_DB_PATH` or default `$HOME`). SQLite databases in WAL mode may require access to existing WAL/shared-memory sidecar files or permission to create them in the parent directory, even for read-only queries. Use `pmgr migrate [--json]` to upgrade an existing older ledger in place without adding business records.
 
-For MCP clients that run local stdio servers (such as macOS Gemini App Local MCP), run:
+### Local stdio MCP (`pmgr mcp --stdio`)
+
+For sandboxed desktop clients that support local stdio MCP (such as macOS Gemini App: **Custom > Connected Apps > + Custom > Local MCP**), run:
 
 ```sh
 /absolute/path/to/node /absolute/path/to/project-mgr/dist/cli.js mcp --stdio
 ```
 
 Set `PMGR_DB_PATH` explicitly in the MCP client environment so redirected `$HOME` directories cannot select the wrong ledger. By default `pmgr mcp` fails closed if the database file does not exist or needs migration; pass `--init` only when creating a new test ledger. All 14 MCP tools reuse the same domain and SQLite transaction logic as the CLI, with `add_status` requiring explicit `status` and returning `{ entry, inserted }`.
+
+### Streamable HTTP MCP (`pmgr mcp --http`) and remote stdio bridge (`pmgr mcp --remote`)
+
+To host a single authoritative ledger on a LAN machine (for example, a Mac mini), run the zero-dependency Streamable HTTP MCP server (`POST /mcp`, `DELETE /mcp`, `GET /health` lightweight liveness):
+
+```sh
+# Generate a literal random token first (Node --env-file does not run shell substitution)
+openssl rand -hex 32
+
+# Store in a 0600 env file (e.g. ~/.config/project-mgr/mcp.env):
+# PMGR_DB_PATH=/Users/<user>/.local/share/project-mgr/project-mgr.sqlite
+# PMGR_MCP_HOST=192.168.x.x
+# PMGR_MCP_PORT=3100
+# PMGR_MCP_TOKEN=<literal-64-hex-token>
+
+/absolute/path/to/node --env-file=/Users/<user>/.config/project-mgr/mcp.env \
+  /absolute/path/to/project-mgr/dist/cli.js mcp --http
+```
+
+Security and protocol contract:
+
+- **Default bind**: `127.0.0.1:3100` (`--host` / `PMGR_MCP_HOST`, `--port` / `PMGR_MCP_PORT`). Binding to any non-loopback host fails closed unless `PMGR_MCP_TOKEN` is set to at least 32 printable non-whitespace ASCII characters and `PMGR_DB_PATH` is a file-backed database (not `:memory:`). Static Bearer token authentication is a private-deployment convention (not MCP OAuth 2.1); plaintext HTTP should only be used inside a trusted private LAN or behind TLS/Tailscale.
+- **Protocol versions**: Streamable HTTP negotiates `2025-11-25`, `2025-06-18`, and `2025-03-26` (`2024-11-05` is stdio-only). `GET /mcp` returns `405` (`Allow: POST, DELETE`), browser `Origin` headers on `/mcp` are rejected with `403`, and `GET /health` is a lightweight `SELECT 1` liveness probe exposing no database metadata.
+- **Stdio-to-HTTP bridge**: Clients that only support local stdio MCP (such as macOS Gemini App) can connect to `pmgr mcp --http` without third-party wrappers or any local database:
+
+```sh
+# Env: PMGR_MCP_TOKEN=<literal-token> (optional PMGR_MCP_MAX_RESPONSE_BYTES, default 16 MiB)
+/absolute/path/to/node /absolute/path/to/project-mgr/dist/cli.js mcp --remote http://192.168.x.x:3100/mcp
+```
+
+`pmgr mcp --remote` specifically targets JSON-response Streamable HTTP servers (`pmgr mcp --http`, not SSE-streaming servers), disables HTTP redirects, validates JSON-RPC 2.0 envelopes strictly, and transparently recovers once from server-confirmed `404` expired-session responses (never auto-retrying timeouts or `5xx` errors).

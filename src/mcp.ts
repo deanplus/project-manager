@@ -1,4 +1,12 @@
+import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { readFileSync } from "node:fs";
+import {
+  createServer,
+  type IncomingMessage,
+  type Server,
+  type ServerResponse,
+} from "node:http";
+import { URL } from "node:url";
 import {
   addStatus,
   at,
@@ -33,9 +41,24 @@ export const MCP_PROTOCOL_VERSIONS = [
   "2025-03-26",
   "2024-11-05",
 ] as const;
+export const MCP_HTTP_PROTOCOL_VERSIONS = [
+  "2025-11-25",
+  "2025-06-18",
+  "2025-03-26",
+] as const;
 export const DEFAULT_MCP_PROTOCOL_VERSION = "2025-06-18";
 export const MCP_MAX_MESSAGE_BYTES = 131_072;
 export const MCP_MAX_BATCH_SIZE = 20;
+export const MCP_DEFAULT_HTTP_HOST = "127.0.0.1";
+export const MCP_DEFAULT_HTTP_PORT = 3100;
+export const MCP_DEFAULT_MAX_SESSIONS = 256;
+export const MCP_DEFAULT_SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+export const MCP_DEFAULT_MAX_CONNECTIONS = 128;
+export const MCP_DEFAULT_SHUTDOWN_GRACE_MS = 5_000;
+export const MCP_DEFAULT_MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
+export const MCP_DEFAULT_MAX_QUEUED_LINES = 16;
+export const MCP_DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+export const MCP_MIN_REMOTE_TOKEN_LENGTH = 32;
 
 export type McpToolAnnotations = {
   readOnlyHint: boolean;
@@ -66,6 +89,47 @@ export type McpStdioOptions = {
   errorOutput?: NodeJS.WritableStream;
   serverVersion?: string;
   maxLineBytes?: number;
+};
+
+export type McpHttpOptions = {
+  db?: Ledger;
+  dbPath?: string;
+  init?: boolean;
+  closeDbOnExit?: boolean;
+  host?: string;
+  port?: number;
+  token?: string;
+  serverVersion?: string;
+  maxBodyBytes?: number;
+  maxSessions?: number;
+  sessionTtlMs?: number;
+  maxConnections?: number;
+  shutdownGraceMs?: number;
+  errorOutput?: NodeJS.WritableStream;
+};
+
+export type McpHttpServerInstance = {
+  server: Server;
+  url: string;
+  healthUrl: string;
+  host: string;
+  port: number;
+  authRequired: boolean;
+  close: () => Promise<void>;
+};
+
+export type McpRemoteOptions = {
+  url: string;
+  token?: string;
+  input?: NodeJS.ReadableStream;
+  output?: NodeJS.WritableStream;
+  errorOutput?: NodeJS.WritableStream;
+  maxLineBytes?: number;
+  maxResponseBytes?: number;
+  maxQueuedLines?: number;
+  requestTimeoutMs?: number;
+  fetchImpl?: typeof fetch;
+  onQueueDepth?: (depth: number) => void;
 };
 
 type JsonRpcId = string | number;
@@ -683,6 +747,7 @@ function handleSingleMessage(
   session: McpSessionState,
   serverVersion: string,
   inBatch: boolean,
+  supportedVersions: readonly string[],
 ): JsonRpcResponse | null {
   if (!isPlainObject(raw)) {
     return errorResponse(null, -32600, "Invalid Request");
@@ -756,9 +821,7 @@ function handleSingleMessage(
         "Invalid params: initialize requires protocolVersion, capabilities, and clientInfo { name, version }",
       );
     }
-    const negotiated = (MCP_PROTOCOL_VERSIONS as readonly string[]).includes(
-      protocolVersion,
-    )
+    const negotiated = supportedVersions.includes(protocolVersion)
       ? protocolVersion
       : DEFAULT_MCP_PROTOCOL_VERSION;
     session.protocolVersion = negotiated;
@@ -849,6 +912,7 @@ export function handleMcpPayload(
   payload: unknown,
   session: McpSessionState,
   serverVersion = readPackageVersion(),
+  supportedVersions: readonly string[] = MCP_PROTOCOL_VERSIONS,
 ): JsonRpcResponse | JsonRpcResponse[] | null {
   if (Array.isArray(payload)) {
     const allowsBatch =
@@ -867,12 +931,26 @@ export function handleMcpPayload(
     }
     const responses: JsonRpcResponse[] = [];
     for (const item of payload) {
-      const res = handleSingleMessage(db, item, session, serverVersion, true);
+      const res = handleSingleMessage(
+        db,
+        item,
+        session,
+        serverVersion,
+        true,
+        supportedVersions,
+      );
       if (res !== null) responses.push(res);
     }
     return responses.length > 0 ? responses : null;
   }
-  return handleSingleMessage(db, payload, session, serverVersion, false);
+  return handleSingleMessage(
+    db,
+    payload,
+    session,
+    serverVersion,
+    false,
+    supportedVersions,
+  );
 }
 
 export function runMcpStdio(options: McpStdioOptions = {}): Promise<void> {
@@ -1010,5 +1088,1522 @@ export function runMcpStdio(options: McpStdioOptions = {}): Promise<void> {
     input.on("data", onData);
     input.once("end", onEnd);
     input.once("close", finish);
+  });
+}
+
+const ASCII_TOKEN_PATTERN = /^[!-~]+$/;
+const LOOPBACK_HOST_HEADER_PATTERN =
+  /^(localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i;
+
+export function isLoopbackHost(host: string): boolean {
+  const normalized = host.trim().toLowerCase();
+  return (
+    normalized === "127.0.0.1" ||
+    normalized === "::1" ||
+    normalized === "localhost"
+  );
+}
+
+export function validateMcpToken(
+  raw: string,
+  requireMinLength: boolean,
+): string {
+  if (!ASCII_TOKEN_PATTERN.test(raw)) {
+    throw new ValidationError(
+      "PMGR_MCP_TOKEN must contain only printable non-whitespace ASCII characters",
+    );
+  }
+  if (requireMinLength && raw.length < MCP_MIN_REMOTE_TOKEN_LENGTH) {
+    throw new ValidationError(
+      `PMGR_MCP_TOKEN must be at least ${MCP_MIN_REMOTE_TOKEN_LENGTH} characters when binding to a non-loopback host`,
+    );
+  }
+  return raw;
+}
+
+function validateRemoteUrl(raw: string): {
+  targetUrl: string;
+  safeLabel: string;
+} {
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new ValidationError("remote MCP URL must be a valid http(s) URL");
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new ValidationError("remote MCP URL must use http:// or https://");
+  }
+  if (parsed.username || parsed.password) {
+    throw new ValidationError(
+      "remote MCP URL must not contain embedded credentials",
+    );
+  }
+  return {
+    targetUrl: parsed.toString(),
+    safeLabel: `${parsed.origin}${parsed.pathname}`,
+  };
+}
+
+function resolveMaxResponseBytes(explicit?: number): number {
+  if (explicit !== undefined) {
+    if (!Number.isSafeInteger(explicit) || explicit <= 0) {
+      throw new ValidationError("maxResponseBytes must be a positive integer");
+    }
+    return explicit;
+  }
+  const envRaw = process.env.PMGR_MCP_MAX_RESPONSE_BYTES;
+  if (envRaw === undefined) return MCP_DEFAULT_MAX_RESPONSE_BYTES;
+  if (!/^[1-9]\d*$/.test(envRaw)) {
+    throw new ValidationError(
+      "PMGR_MCP_MAX_RESPONSE_BYTES must be a positive integer",
+    );
+  }
+  const parsed = Number(envRaw);
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+    throw new ValidationError(
+      "PMGR_MCP_MAX_RESPONSE_BYTES must be a positive integer",
+    );
+  }
+  return parsed;
+}
+
+function formatUrlHost(host: string): string {
+  return host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
+}
+
+function sha256Digest(value: string): Buffer {
+  return createHash("sha256").update(value, "utf8").digest();
+}
+
+function verifyBearerToken(
+  header: string | undefined,
+  expectedDigest: Buffer,
+): boolean {
+  if (!header) return false;
+  const match = /^Bearer ([!-~]+)$/.exec(header);
+  if (!match) return false;
+  return timingSafeEqual(sha256Digest(match[1]), expectedDigest);
+}
+
+const CRITICAL_HEADER_STATUS = new Map<string, number>([
+  ["host", 403],
+  ["origin", 403],
+  ["authorization", 401],
+  ["mcp-session-id", 400],
+  ["mcp-protocol-version", 400],
+  ["content-type", 400],
+  ["content-length", 400],
+]);
+
+function findDuplicateCriticalHeader(
+  rawHeaders: string[],
+): { status: number; header: string } | null {
+  const counts = new Map<string, number>();
+  for (let i = 0; i < rawHeaders.length; i += 2) {
+    const name = rawHeaders[i].toLowerCase();
+    if (CRITICAL_HEADER_STATUS.has(name)) {
+      counts.set(name, (counts.get(name) ?? 0) + 1);
+    }
+  }
+  for (const [header, status] of CRITICAL_HEADER_STATUS) {
+    if ((counts.get(header) ?? 0) > 1) return { status, header };
+  }
+  return null;
+}
+
+function parseMediaType(header: string | null | undefined): string {
+  if (!header) return "";
+  return header.split(";", 1)[0].trim().toLowerCase();
+}
+
+function acceptsJson(header: string | undefined): boolean {
+  if (!header || !header.trim()) return true;
+  for (const part of header.split(",")) {
+    const segments = part.split(";").map((s) => s.trim());
+    const mediaRange = segments[0].toLowerCase();
+    if (
+      mediaRange !== "application/json" &&
+      mediaRange !== "application/*" &&
+      mediaRange !== "*/*"
+    ) {
+      continue;
+    }
+    let quality = 1;
+    for (let i = 1; i < segments.length; i += 1) {
+      const match = /^q\s*=\s*(.+)$/i.exec(segments[i]);
+      if (match) {
+        const parsed = Number(match[1]);
+        quality = Number.isFinite(parsed) ? parsed : 0;
+      }
+    }
+    if (quality > 0) return true;
+  }
+  return false;
+}
+
+function sendHttpJson(
+  res: ServerResponse,
+  statusCode: number,
+  body: unknown,
+  extraHeaders: Record<string, string> = {},
+): void {
+  res.writeHead(statusCode, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+    ...extraHeaders,
+  });
+  res.end(JSON.stringify(body));
+}
+
+function sendHttpEmpty(
+  res: ServerResponse,
+  statusCode: number,
+  extraHeaders: Record<string, string> = {},
+): void {
+  res.writeHead(statusCode, {
+    "Cache-Control": "no-store",
+    ...extraHeaders,
+  });
+  res.end();
+}
+
+function isInitializeRequest(
+  payload: unknown,
+): payload is Record<string, unknown> & { id: JsonRpcId } {
+  return (
+    isPlainObject(payload) &&
+    payload.jsonrpc === "2.0" &&
+    payload.method === "initialize" &&
+    Object.prototype.hasOwnProperty.call(payload, "id") &&
+    isValidRequestId(payload.id)
+  );
+}
+
+type BodyReadResult =
+  { kind: "ok"; data: Buffer } | { kind: "too-large" } | { kind: "aborted" };
+
+function readHttpRequestBody(
+  req: IncomingMessage,
+  maxBytes: number,
+): Promise<BodyReadResult> {
+  return new Promise((resolveBody) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+
+    const done = (result: BodyReadResult) => {
+      req.off("data", onData);
+      req.off("end", onEnd);
+      req.off("error", onAbort);
+      req.off("close", onAbort);
+      resolveBody(result);
+    };
+
+    const onData = (chunk: Buffer) => {
+      total += chunk.length;
+      if (total > maxBytes) {
+        done({ kind: "too-large" });
+        return;
+      }
+      chunks.push(chunk);
+    };
+
+    const onEnd = () => {
+      done({ kind: "ok", data: Buffer.concat(chunks, total) });
+    };
+
+    const onAbort = () => {
+      done({ kind: "aborted" });
+    };
+
+    req.on("data", onData);
+    req.once("end", onEnd);
+    req.once("error", onAbort);
+    req.once("close", onAbort);
+  });
+}
+
+type HttpSessionEntry = {
+  state: McpSessionState;
+  lastSeenAt: number;
+};
+
+export function startMcpHttpServer(
+  options: McpHttpOptions = {},
+): Promise<McpHttpServerInstance> {
+  const host = (
+    options.host ??
+    process.env.PMGR_MCP_HOST ??
+    MCP_DEFAULT_HTTP_HOST
+  ).trim();
+  if (!host) {
+    return Promise.reject(new ValidationError("host must be non-empty"));
+  }
+  const rawPort =
+    options.port !== undefined
+      ? options.port
+      : process.env.PMGR_MCP_PORT !== undefined
+        ? Number(process.env.PMGR_MCP_PORT)
+        : MCP_DEFAULT_HTTP_PORT;
+  if (!Number.isInteger(rawPort) || rawPort < 0 || rawPort > 65535) {
+    return Promise.reject(
+      new ValidationError("port must be an integer between 0 and 65535"),
+    );
+  }
+  const loopback = isLoopbackHost(host);
+  const rawToken =
+    options.token !== undefined ? options.token : process.env.PMGR_MCP_TOKEN;
+  let tokenDigest: Buffer | null = null;
+  try {
+    if (rawToken !== undefined) {
+      const validated = validateMcpToken(rawToken, !loopback);
+      tokenDigest = sha256Digest(validated);
+    } else if (!loopback) {
+      throw new ValidationError(
+        `PMGR_MCP_TOKEN (at least ${MCP_MIN_REMOTE_TOKEN_LENGTH} characters) is required when binding to a non-loopback host`,
+      );
+    }
+    const resolvedDbPath = options.dbPath ?? databasePath();
+    if (!loopback && !options.db && resolvedDbPath === ":memory:") {
+      throw new ValidationError(
+        "PMGR_DB_PATH=:memory: is not allowed when binding MCP HTTP to a non-loopback host",
+      );
+    }
+  } catch (error) {
+    return Promise.reject(error);
+  }
+
+  const ownsDb = !options.db;
+  let db: Ledger;
+  try {
+    db =
+      options.db ??
+      openLedger(options.dbPath, {
+        mustExist: options.init !== true,
+        allowMigrate: options.init === true,
+      });
+  } catch (error) {
+    return Promise.reject(error);
+  }
+
+  const closeDb = ownsDb || options.closeDbOnExit === true;
+  const serverVersion = options.serverVersion ?? readPackageVersion();
+  const maxBodyBytes = options.maxBodyBytes ?? MCP_MAX_MESSAGE_BYTES;
+  const maxSessions = options.maxSessions ?? MCP_DEFAULT_MAX_SESSIONS;
+  const sessionTtlMs = options.sessionTtlMs ?? MCP_DEFAULT_SESSION_TTL_MS;
+  const maxConnections = options.maxConnections ?? MCP_DEFAULT_MAX_CONNECTIONS;
+  const shutdownGraceMs =
+    options.shutdownGraceMs ?? MCP_DEFAULT_SHUTDOWN_GRACE_MS;
+  const authRequired = tokenDigest !== null;
+  const sessions = new Map<string, HttpSessionEntry>();
+  const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
+
+  const sweepExpiredSessions = (now: number) => {
+    for (const [id, entry] of sessions) {
+      if (now - entry.lastSeenAt > sessionTtlMs) {
+        sessions.delete(id);
+      }
+    }
+  };
+
+  const evictLruSessionIfNeeded = () => {
+    if (sessions.size < maxSessions) return;
+    let oldestId: string | null = null;
+    let oldestTime = Infinity;
+    for (const [id, entry] of sessions) {
+      if (entry.lastSeenAt < oldestTime) {
+        oldestTime = entry.lastSeenAt;
+        oldestId = id;
+      }
+    }
+    sessions.delete(oldestId!);
+  };
+
+  const handleHttpRequest = async (
+    req: IncomingMessage,
+    res: ServerResponse,
+  ): Promise<void> => {
+    const duplicate = findDuplicateCriticalHeader(req.rawHeaders);
+    if (duplicate) {
+      sendHttpJson(
+        res,
+        duplicate.status,
+        { error: `Duplicate ${duplicate.header} header` },
+        duplicate.status === 401 ? { "WWW-Authenticate": "Bearer" } : {},
+      );
+      return;
+    }
+
+    const reqUrl = new URL(req.url!, "http://localhost");
+    const pathname = reqUrl.pathname;
+
+    if (pathname === "/health") {
+      if (req.method !== "GET" && req.method !== "HEAD") {
+        sendHttpJson(
+          res,
+          405,
+          { error: "Method not allowed" },
+          { Allow: "GET, HEAD" },
+        );
+        return;
+      }
+      try {
+        db.prepare("SELECT 1").get();
+        if (req.method === "HEAD") {
+          sendHttpEmpty(res, 200, {
+            "Content-Type": "application/json; charset=utf-8",
+          });
+        } else {
+          sendHttpJson(res, 200, { ok: true });
+        }
+      } catch {
+        if (req.method === "HEAD") {
+          sendHttpEmpty(res, 503, {
+            "Content-Type": "application/json; charset=utf-8",
+          });
+        } else {
+          sendHttpJson(res, 503, { ok: false });
+        }
+      }
+      return;
+    }
+
+    if (pathname !== "/mcp") {
+      sendHttpJson(res, 404, { error: "Not found" });
+      return;
+    }
+
+    if (loopback && !authRequired) {
+      const hostHeader = req.headers.host;
+      if (!hostHeader || !LOOPBACK_HOST_HEADER_PATTERN.test(hostHeader)) {
+        sendHttpJson(res, 403, { error: "Forbidden host" });
+        return;
+      }
+    }
+
+    if (req.headers.origin !== undefined) {
+      sendHttpJson(res, 403, { error: "Origin header not allowed on /mcp" });
+      return;
+    }
+
+    if (tokenDigest !== null) {
+      const authHeader =
+        typeof req.headers.authorization === "string"
+          ? req.headers.authorization
+          : undefined;
+      if (!verifyBearerToken(authHeader, tokenDigest)) {
+        sendHttpJson(
+          res,
+          401,
+          { error: "Unauthorized" },
+          { "WWW-Authenticate": "Bearer" },
+        );
+        return;
+      }
+    }
+
+    if (req.method !== "POST" && req.method !== "DELETE") {
+      sendHttpJson(
+        res,
+        405,
+        { error: "Method not allowed" },
+        { Allow: "POST, DELETE" },
+      );
+      return;
+    }
+
+    const now = Date.now();
+    sweepExpiredSessions(now);
+
+    const sessionIdHeader =
+      typeof req.headers["mcp-session-id"] === "string"
+        ? req.headers["mcp-session-id"].trim()
+        : "";
+    const protocolHeader =
+      typeof req.headers["mcp-protocol-version"] === "string"
+        ? req.headers["mcp-protocol-version"].trim()
+        : undefined;
+
+    if (
+      protocolHeader !== undefined &&
+      !(MCP_HTTP_PROTOCOL_VERSIONS as readonly string[]).includes(
+        protocolHeader,
+      )
+    ) {
+      sendHttpJson(res, 400, {
+        error: "Unsupported MCP-Protocol-Version header",
+      });
+      return;
+    }
+
+    if (req.method === "DELETE") {
+      if (!sessionIdHeader) {
+        sendHttpJson(res, 400, { error: "Mcp-Session-Id header is required" });
+        return;
+      }
+      const existing = sessions.get(sessionIdHeader);
+      if (!existing) {
+        sendHttpJson(res, 404, { error: "Session not found or expired" });
+        return;
+      }
+      if (
+        protocolHeader !== undefined &&
+        protocolHeader !== existing.state.protocolVersion
+      ) {
+        sendHttpJson(res, 400, {
+          error: "MCP-Protocol-Version does not match session",
+        });
+        return;
+      }
+      sessions.delete(sessionIdHeader);
+      sendHttpEmpty(res, 204);
+      return;
+    }
+
+    if (parseMediaType(req.headers["content-type"]) !== "application/json") {
+      sendHttpJson(res, 415, {
+        error: "Content-Type must be application/json",
+      });
+      return;
+    }
+    if (!acceptsJson(req.headers.accept)) {
+      sendHttpJson(res, 406, { error: "Accept must allow application/json" });
+      return;
+    }
+
+    const rawLength = req.headers["content-length"];
+    if (rawLength !== undefined && Number(rawLength) > maxBodyBytes) {
+      sendHttpJson(res, 413, { error: "Payload too large" });
+      return;
+    }
+
+    const bodyResult = await readHttpRequestBody(req, maxBodyBytes);
+    if (bodyResult.kind === "aborted") return;
+    if (bodyResult.kind === "too-large") {
+      sendHttpJson(res, 413, { error: "Payload too large" });
+      return;
+    }
+
+    let parsed: unknown;
+    try {
+      const text = utf8Decoder.decode(bodyResult.data);
+      parsed = JSON.parse(text) as unknown;
+    } catch {
+      sendHttpJson(res, 400, errorResponse(null, -32700, "Parse error"));
+      return;
+    }
+
+    if (isInitializeRequest(parsed)) {
+      if (sessionIdHeader) {
+        sendHttpJson(res, 400, {
+          error: "initialize must not include Mcp-Session-Id",
+        });
+        return;
+      }
+      const tempState = createMcpSession();
+      const response = handleMcpPayload(
+        db,
+        parsed,
+        tempState,
+        serverVersion,
+        MCP_HTTP_PROTOCOL_VERSIONS,
+      );
+      if (
+        !response ||
+        Array.isArray(response) ||
+        Object.prototype.hasOwnProperty.call(response, "error")
+      ) {
+        sendHttpJson(res, 400, response);
+        return;
+      }
+      evictLruSessionIfNeeded();
+      const newSessionId = randomUUID();
+      sessions.set(newSessionId, { state: tempState, lastSeenAt: now });
+      sendHttpJson(res, 200, response, {
+        "Mcp-Session-Id": newSessionId,
+        "MCP-Protocol-Version": tempState.protocolVersion,
+      });
+      return;
+    }
+
+    if (!sessionIdHeader) {
+      sendHttpJson(res, 400, { error: "Mcp-Session-Id header is required" });
+      return;
+    }
+    const existing = sessions.get(sessionIdHeader);
+    if (!existing) {
+      sendHttpJson(res, 404, { error: "Session not found or expired" });
+      return;
+    }
+    if (
+      protocolHeader !== undefined &&
+      protocolHeader !== existing.state.protocolVersion
+    ) {
+      sendHttpJson(res, 400, {
+        error: "MCP-Protocol-Version does not match session",
+      });
+      return;
+    }
+    existing.lastSeenAt = now;
+    const response = handleMcpPayload(
+      db,
+      parsed,
+      existing.state,
+      serverVersion,
+      MCP_HTTP_PROTOCOL_VERSIONS,
+    );
+    const sessionHeaders = {
+      "Mcp-Session-Id": sessionIdHeader,
+      "MCP-Protocol-Version": existing.state.protocolVersion,
+    };
+    if (response === null) {
+      sendHttpEmpty(res, 202, sessionHeaders);
+      return;
+    }
+    sendHttpJson(res, 200, response, sessionHeaders);
+  };
+
+  const server = createServer((req, res) => {
+    void handleHttpRequest(req, res).catch(() => {
+      if (!res.writableEnded) {
+        sendHttpJson(res, 500, errorResponse(null, -32603, "Internal error"));
+      }
+    });
+  });
+  server.maxConnections = maxConnections;
+  server.headersTimeout = 10_000;
+  server.requestTimeout = 30_000;
+  server.keepAliveTimeout = 60_000;
+
+  let closePromise: Promise<void> | null = null;
+  const closeServer = (): Promise<void> => {
+    if (closePromise) return closePromise;
+    closePromise = new Promise<void>((resolveClose) => {
+      const graceTimer = setTimeout(() => {
+        server.closeAllConnections();
+      }, shutdownGraceMs);
+      graceTimer.unref();
+      server.close(() => {
+        clearTimeout(graceTimer);
+        sessions.clear();
+        if (closeDb) db.close();
+        resolveClose();
+      });
+      server.closeIdleConnections();
+    });
+    return closePromise;
+  };
+
+  return new Promise((resolveStart, rejectStart) => {
+    server.once("error", (err) => {
+      if (closeDb) db.close();
+      rejectStart(err);
+    });
+    server.listen(rawPort, host, () => {
+      /* c8 ignore start -- server.address() string fallback only applies to UNIX sockets */
+      const address = server.address();
+      const actualPort =
+        typeof address === "object" && address !== null
+          ? address.port
+          : rawPort;
+      /* c8 ignore stop */
+      const origin = `http://${formatUrlHost(host)}:${actualPort}`;
+      resolveStart({
+        server,
+        url: `${origin}/mcp`,
+        healthUrl: `${origin}/health`,
+        host,
+        port: actualPort,
+        authRequired,
+        close: closeServer,
+      });
+    });
+  });
+}
+
+function isValidJsonRpcResponseObject(
+  value: unknown,
+): value is JsonRpcResponse {
+  if (!isPlainObject(value) || value.jsonrpc !== "2.0") return false;
+  if (!Object.prototype.hasOwnProperty.call(value, "id")) return false;
+  const hasResult = Object.prototype.hasOwnProperty.call(value, "result");
+  const hasError = Object.prototype.hasOwnProperty.call(value, "error");
+  if (hasResult === hasError) return false;
+  if (hasResult) return isValidRequestId(value.id);
+  const err = value.error;
+  return (
+    (value.id === null || isValidRequestId(value.id)) &&
+    isPlainObject(err) &&
+    typeof err.code === "number" &&
+    Number.isInteger(err.code) &&
+    typeof err.message === "string"
+  );
+}
+
+function isValidNotificationObject(
+  value: unknown,
+): value is Record<string, unknown> {
+  return (
+    isPlainObject(value) &&
+    value.jsonrpc === "2.0" &&
+    typeof value.method === "string" &&
+    !Object.prototype.hasOwnProperty.call(value, "id") &&
+    (value.params === undefined || isPlainObject(value.params))
+  );
+}
+
+function containsInitializedNotification(payload: unknown): boolean {
+  if (isValidNotificationObject(payload)) {
+    return payload.method === "notifications/initialized";
+  }
+  if (Array.isArray(payload)) {
+    return payload.some(
+      (item) =>
+        isValidNotificationObject(item) &&
+        item.method === "notifications/initialized",
+    );
+  }
+  return false;
+}
+
+type OutgoingPayloadClass =
+  | { kind: "initialize"; id: JsonRpcId }
+  | { kind: "request"; id: JsonRpcId }
+  | { kind: "notification" }
+  | { kind: "invalid-single" }
+  | {
+      kind: "batch";
+      expectedIds: JsonRpcId[];
+      expectedNullErrors: number;
+      isEmpty: boolean;
+      isNotificationOnly: boolean;
+    };
+
+function classifyOutgoingPayload(payload: unknown): OutgoingPayloadClass {
+  if (Array.isArray(payload)) {
+    if (payload.length === 0) {
+      return {
+        kind: "batch",
+        expectedIds: [],
+        expectedNullErrors: 0,
+        isEmpty: true,
+        isNotificationOnly: false,
+      };
+    }
+    const expectedIds: JsonRpcId[] = [];
+    let expectedNullErrors = 0;
+    for (const item of payload) {
+      if (!isPlainObject(item)) {
+        expectedNullErrors += 1;
+        continue;
+      }
+      const hasId = Object.prototype.hasOwnProperty.call(item, "id");
+      if (hasId) {
+        if (isValidRequestId(item.id)) expectedIds.push(item.id);
+        else expectedNullErrors += 1;
+        continue;
+      }
+      if (item.jsonrpc !== "2.0" || typeof item.method !== "string") {
+        expectedNullErrors += 1;
+      }
+    }
+    return {
+      kind: "batch",
+      expectedIds,
+      expectedNullErrors,
+      isEmpty: false,
+      isNotificationOnly: expectedIds.length === 0 && expectedNullErrors === 0,
+    };
+  }
+  if (isInitializeRequest(payload)) {
+    return { kind: "initialize", id: payload.id };
+  }
+  if (isPlainObject(payload)) {
+    const hasId = Object.prototype.hasOwnProperty.call(payload, "id");
+    if (hasId && isValidRequestId(payload.id)) {
+      return { kind: "request", id: payload.id };
+    }
+    if (
+      !hasId &&
+      payload.jsonrpc === "2.0" &&
+      typeof payload.method === "string"
+    ) {
+      return { kind: "notification" };
+    }
+  }
+  return { kind: "invalid-single" };
+}
+
+function formatBridgeError(
+  classification: OutgoingPayloadClass,
+  message: string,
+): JsonRpcResponse | JsonRpcResponse[] | null {
+  if (
+    classification.kind === "initialize" ||
+    classification.kind === "request"
+  ) {
+    return errorResponse(classification.id, -32603, message);
+  }
+  if (classification.kind === "invalid-single") {
+    return errorResponse(null, -32603, message);
+  }
+  if (classification.kind === "notification") {
+    return null;
+  }
+  if (classification.expectedIds.length > 0) {
+    return classification.expectedIds.map((id) =>
+      errorResponse(id, -32603, message),
+    );
+  }
+  if (classification.isEmpty || classification.expectedNullErrors > 0) {
+    return errorResponse(null, -32603, message);
+  }
+  return null;
+}
+
+function validateHttpResponseEnvelope(
+  classification: OutgoingPayloadClass,
+  parsed: unknown,
+): boolean {
+  if (
+    classification.kind === "initialize" ||
+    classification.kind === "request"
+  ) {
+    return (
+      isValidJsonRpcResponseObject(parsed) && parsed.id === classification.id
+    );
+  }
+  if (classification.kind === "invalid-single") {
+    return (
+      isValidJsonRpcResponseObject(parsed) &&
+      parsed.id === null &&
+      Object.prototype.hasOwnProperty.call(parsed, "error")
+    );
+  }
+  if (classification.kind === "notification") {
+    return false;
+  }
+  // Batch: server may reject the whole batch with a single id:null JSON-RPC error
+  // (e.g. empty batch, oversized batch, or protocol >= 2025-06-18).
+  if (
+    isValidJsonRpcResponseObject(parsed) &&
+    parsed.id === null &&
+    Object.prototype.hasOwnProperty.call(parsed, "error")
+  ) {
+    return true;
+  }
+  if (
+    classification.isEmpty ||
+    classification.isNotificationOnly ||
+    !Array.isArray(parsed) ||
+    parsed.length !==
+      classification.expectedIds.length + classification.expectedNullErrors
+  ) {
+    return false;
+  }
+  const expectedSet = new Set<JsonRpcId>(classification.expectedIds);
+  const seenIds = new Set<JsonRpcId>();
+  let nullErrorCount = 0;
+  for (const item of parsed) {
+    if (!isValidJsonRpcResponseObject(item)) return false;
+    if (item.id === null) {
+      nullErrorCount += 1;
+      continue;
+    }
+    if (!expectedSet.has(item.id) || seenIds.has(item.id)) return false;
+    seenIds.add(item.id);
+  }
+  return (
+    seenIds.size === expectedSet.size &&
+    nullErrorCount === classification.expectedNullErrors
+  );
+}
+
+async function readLimitedResponseText(
+  res: Response,
+  maxBytes: number,
+  signal: AbortSignal,
+): Promise<string> {
+  const lengthHeader = res.headers.get("content-length");
+  if (lengthHeader !== null && /^\d+$/.test(lengthHeader)) {
+    if (Number(lengthHeader) > maxBytes) {
+      await res.body?.cancel();
+      throw new ValidationError(
+        `Remote MCP response exceeds maximum size (${maxBytes} bytes); increase PMGR_MCP_MAX_RESPONSE_BYTES or use narrower/paged queries`,
+      );
+    }
+  }
+  if (!res.body) return "";
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  const onAbort = () => {
+    void reader.cancel();
+  };
+  signal.addEventListener("abort", onAbort, { once: true });
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (signal.aborted) {
+        throw new Error("Remote MCP request aborted");
+      }
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel();
+        throw new ValidationError(
+          `Remote MCP response exceeds maximum size (${maxBytes} bytes); increase PMGR_MCP_MAX_RESPONSE_BYTES or use narrower/paged queries`,
+        );
+      }
+      chunks.push(value);
+    }
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+    reader.releaseLock();
+  }
+  const combined = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder("utf-8", { fatal: true }).decode(combined);
+}
+
+export function runMcpRemote(options: McpRemoteOptions): Promise<void> {
+  let targetUrl: string;
+  let safeLabel: string;
+  let token: string | null = null;
+  let maxResponseBytes: number;
+  try {
+    ({ targetUrl, safeLabel } = validateRemoteUrl(options.url));
+    const rawToken =
+      options.token !== undefined ? options.token : process.env.PMGR_MCP_TOKEN;
+    if (rawToken !== undefined) {
+      token = validateMcpToken(rawToken, false);
+    }
+    maxResponseBytes = resolveMaxResponseBytes(options.maxResponseBytes);
+  } catch (error) {
+    return Promise.reject(error);
+  }
+
+  const input = options.input ?? process.stdin;
+  const output = options.output ?? process.stdout;
+  const errorOutput = options.errorOutput ?? process.stderr;
+  const maxLineBytes = options.maxLineBytes ?? MCP_MAX_MESSAGE_BYTES;
+  const maxQueuedLines = options.maxQueuedLines ?? MCP_DEFAULT_MAX_QUEUED_LINES;
+  const requestTimeoutMs =
+    options.requestTimeoutMs ?? MCP_DEFAULT_REQUEST_TIMEOUT_MS;
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const onQueueDepth = options.onQueueDepth;
+
+  errorOutput.write(
+    `project-mgr MCP remote bridge ready (target: ${safeLabel}, auth: ${token ? "enabled" : "disabled"})\n`,
+  );
+
+  let sessionId: string | null = null;
+  let negotiatedVersion: string | null = null;
+  let lastInitializeRaw: string | null = null;
+  let clientSentInitialized = false;
+  let serverInitialized = false;
+
+  let activeController: AbortController | null = null;
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+
+  const buildHeaders = (
+    sid: string | null,
+    ver: string | null,
+    includeContentType: boolean,
+  ): Record<string, string> => {
+    const headers: Record<string, string> = {
+      Accept: "application/json, text/event-stream",
+      Connection: "close",
+    };
+    if (includeContentType) headers["Content-Type"] = "application/json";
+    if (token) headers.Authorization = `Bearer ${token}`;
+    if (sid) headers["Mcp-Session-Id"] = sid;
+    if (ver) headers["MCP-Protocol-Version"] = ver;
+    return headers;
+  };
+
+  const withRequestTimeout = async <T>(
+    timeoutMs: number,
+    fn: (signal: AbortSignal) => Promise<T>,
+  ): Promise<T> => {
+    const controller = new AbortController();
+    activeController = controller;
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      return await fn(controller.signal);
+    } finally {
+      clearTimeout(timer);
+      if (activeController === controller) activeController = null;
+    }
+  };
+
+  const deleteSessionBestEffort = async (
+    sid: string | null,
+    ver: string | null,
+  ): Promise<void> => {
+    if (!sid) return;
+    try {
+      await withRequestTimeout(2_000, async (signal) => {
+        const res = await fetchImpl(targetUrl, {
+          method: "DELETE",
+          headers: buildHeaders(sid, ver, false),
+          redirect: "error",
+          signal,
+        });
+        await res.arrayBuffer();
+      });
+    } catch {
+      // Best-effort cleanup only.
+    }
+  };
+
+  const reinitializeSession = async (): Promise<boolean> => {
+    let newSessionId: string | null = null;
+    try {
+      const initOk = await withRequestTimeout(
+        requestTimeoutMs,
+        async (signal) => {
+          const initRes = await fetchImpl(targetUrl, {
+            method: "POST",
+            headers: buildHeaders(null, null, true),
+            body: lastInitializeRaw,
+            redirect: "error",
+            signal,
+          });
+          if (
+            initRes.status !== 200 ||
+            parseMediaType(initRes.headers.get("content-type")) !==
+              "application/json"
+          ) {
+            await initRes.body?.cancel();
+            return false;
+          }
+          newSessionId = initRes.headers.get("mcp-session-id")?.trim() || null;
+          const bodyText = await readLimitedResponseText(
+            initRes,
+            maxResponseBytes,
+            signal,
+          );
+          const initJson: unknown = JSON.parse(bodyText);
+          if (
+            !newSessionId ||
+            !isValidJsonRpcResponseObject(initJson) ||
+            !Object.prototype.hasOwnProperty.call(initJson, "result")
+          ) {
+            return false;
+          }
+          const result = (initJson as JsonRpcSuccess).result;
+          return (
+            isPlainObject(result) &&
+            result.protocolVersion === negotiatedVersion
+          );
+        },
+      );
+      if (!initOk || !newSessionId) {
+        await deleteSessionBestEffort(newSessionId, null);
+        return false;
+      }
+
+      if (clientSentInitialized) {
+        const notifOk = await withRequestTimeout(
+          requestTimeoutMs,
+          async (signal) => {
+            const notifRes = await fetchImpl(targetUrl, {
+              method: "POST",
+              headers: buildHeaders(newSessionId, negotiatedVersion, true),
+              body: JSON.stringify({
+                jsonrpc: "2.0",
+                method: "notifications/initialized",
+              }),
+              redirect: "error",
+              signal,
+            });
+            await notifRes.arrayBuffer();
+            return notifRes.status === 202;
+          },
+        );
+        if (!notifOk) {
+          await deleteSessionBestEffort(newSessionId, negotiatedVersion);
+          return false;
+        }
+      }
+
+      sessionId = newSessionId;
+      serverInitialized = clientSentInitialized;
+      return true;
+    } catch {
+      await deleteSessionBestEffort(newSessionId, negotiatedVersion);
+      return false;
+    }
+  };
+
+  const writeStdout = async (payload: unknown): Promise<void> => {
+    const line = `${JSON.stringify(payload)}\n`;
+    if (!output.writable) return;
+    const ok = output.write(line);
+    if (!ok) {
+      await new Promise<void>((resolveDrain) => {
+        const onDone = () => {
+          output.off("drain", onDone);
+          output.off("close", onDone);
+          output.off("error", onDone);
+          resolveDrain();
+        };
+        output.once("drain", onDone);
+        output.once("close", onDone);
+        output.once("error", onDone);
+      });
+    }
+  };
+
+  const emitFailure = async (
+    classification: OutgoingPayloadClass,
+    message: string,
+  ): Promise<void> => {
+    const errPayload = formatBridgeError(classification, message);
+    if (errPayload !== null) {
+      await writeStdout(errPayload);
+    } else {
+      errorOutput.write(`project-mgr MCP remote bridge: ${message}\n`);
+    }
+  };
+
+  const forwardPayload = async (
+    rawText: string,
+    parsed: unknown,
+    classification: OutgoingPayloadClass,
+  ): Promise<void> => {
+    const hasInitNotif = containsInitializedNotification(parsed);
+    if (hasInitNotif) {
+      clientSentInitialized = true;
+    }
+
+    const isPureNotification =
+      classification.kind === "notification" ||
+      (classification.kind === "batch" && classification.isNotificationOnly);
+
+    if (classification.kind === "initialize") {
+      try {
+        const outcome = await withRequestTimeout(
+          requestTimeoutMs,
+          async (signal) => {
+            const res = await fetchImpl(targetUrl, {
+              method: "POST",
+              headers: buildHeaders(null, null, true),
+              body: rawText,
+              redirect: "error",
+              signal,
+            });
+            if (
+              (res.status !== 200 && res.status !== 400) ||
+              parseMediaType(res.headers.get("content-type")) !==
+                "application/json"
+            ) {
+              await res.body?.cancel();
+              return {
+                kind: "error" as const,
+                message: `Remote MCP initialize failed: HTTP ${res.status}`,
+              };
+            }
+            const text = await readLimitedResponseText(
+              res,
+              maxResponseBytes,
+              signal,
+            );
+            const body: unknown = JSON.parse(text);
+            if (!validateHttpResponseEnvelope(classification, body)) {
+              return {
+                kind: "error" as const,
+                message:
+                  "Remote MCP initialize returned invalid JSON-RPC envelope",
+              };
+            }
+            return {
+              kind: "ok" as const,
+              status: res.status,
+              newSid: res.headers.get("mcp-session-id")?.trim() || null,
+              body,
+            };
+          },
+        );
+        if (outcome.kind === "error") {
+          await emitFailure(classification, outcome.message);
+          return;
+        }
+        if (Object.prototype.hasOwnProperty.call(outcome.body, "error")) {
+          await writeStdout(outcome.body);
+          return;
+        }
+        const result = (outcome.body as JsonRpcSuccess).result;
+        if (
+          outcome.status !== 200 ||
+          !outcome.newSid ||
+          !isPlainObject(result) ||
+          typeof result.protocolVersion !== "string"
+        ) {
+          await emitFailure(
+            classification,
+            "Remote MCP initialize missing Mcp-Session-Id or protocolVersion",
+          );
+          return;
+        }
+        sessionId = outcome.newSid;
+        negotiatedVersion = result.protocolVersion;
+        lastInitializeRaw = rawText;
+        clientSentInitialized = false;
+        serverInitialized = false;
+        await writeStdout(outcome.body);
+      } catch (error) {
+        const detail =
+          error instanceof ValidationError
+            ? error.message
+            : "Remote MCP initialize transport error";
+        await emitFailure(classification, detail);
+      }
+      return;
+    }
+
+    if (
+      sessionId === null &&
+      lastInitializeRaw !== null &&
+      negotiatedVersion !== null
+    ) {
+      const recovered = await reinitializeSession();
+      if (!recovered) {
+        await emitFailure(
+          classification,
+          "Remote MCP session re-initialization failed",
+        );
+        return;
+      }
+      if (hasInitNotif && isPureNotification && serverInitialized) {
+        return;
+      }
+    }
+
+    const sendOnce = async (): Promise<
+      { kind: "retry-404" } | { kind: "done" }
+    > => {
+      try {
+        const outcome = await withRequestTimeout(
+          requestTimeoutMs,
+          async (signal) => {
+            const res = await fetchImpl(targetUrl, {
+              method: "POST",
+              headers: buildHeaders(sessionId, negotiatedVersion, true),
+              body: rawText,
+              redirect: "error",
+              signal,
+            });
+            if (res.status === 404 && sessionId !== null && lastInitializeRaw) {
+              await res.body?.cancel();
+              return { kind: "retry-404" as const };
+            }
+            if (res.status === 202) {
+              await res.arrayBuffer();
+              return { kind: "accepted" as const };
+            }
+            if (
+              res.status !== 200 ||
+              parseMediaType(res.headers.get("content-type")) !==
+                "application/json"
+            ) {
+              await res.body?.cancel();
+              return {
+                kind: "http-error" as const,
+                status: res.status,
+              };
+            }
+            const text = await readLimitedResponseText(
+              res,
+              maxResponseBytes,
+              signal,
+            );
+            const body: unknown = JSON.parse(text);
+            return { kind: "json" as const, body };
+          },
+        );
+        if (outcome.kind === "retry-404") return { kind: "retry-404" };
+        if (outcome.kind === "accepted") {
+          if (isPureNotification) {
+            if (hasInitNotif) serverInitialized = true;
+            return { kind: "done" };
+          }
+          await emitFailure(
+            classification,
+            "Remote MCP server returned unexpected HTTP 202 for request",
+          );
+          return { kind: "done" };
+        }
+        if (outcome.kind === "http-error") {
+          if (hasInitNotif && !serverInitialized) {
+            const stale = sessionId;
+            sessionId = null;
+            serverInitialized = false;
+            await deleteSessionBestEffort(stale, negotiatedVersion);
+          }
+          await emitFailure(
+            classification,
+            `Remote MCP request failed: HTTP ${outcome.status}`,
+          );
+          return { kind: "done" };
+        }
+        if (!validateHttpResponseEnvelope(classification, outcome.body)) {
+          await emitFailure(
+            classification,
+            "Remote MCP response failed JSON-RPC envelope validation",
+          );
+          return { kind: "done" };
+        }
+        if (hasInitNotif) serverInitialized = true;
+        await writeStdout(outcome.body);
+        return { kind: "done" };
+      } catch (error) {
+        if (hasInitNotif && !serverInitialized) {
+          const stale = sessionId;
+          sessionId = null;
+          serverInitialized = false;
+          await deleteSessionBestEffort(stale, negotiatedVersion);
+        }
+        const detail =
+          error instanceof ValidationError
+            ? error.message
+            : "Remote MCP transport error";
+        await emitFailure(classification, detail);
+        return { kind: "done" };
+      }
+    };
+
+    const first = await sendOnce();
+    if (first.kind === "done") return;
+
+    sessionId = null;
+    serverInitialized = false;
+    const recovered = await reinitializeSession();
+    if (!recovered) {
+      await emitFailure(
+        classification,
+        "Remote MCP session expired and re-initialization failed",
+      );
+      return;
+    }
+    if (hasInitNotif && isPureNotification && serverInitialized) {
+      return;
+    }
+    const second = await sendOnce();
+    if (second.kind === "retry-404") {
+      sessionId = null;
+      serverInitialized = false;
+      await emitFailure(
+        classification,
+        "Remote MCP request failed: HTTP 404 after re-initialization",
+      );
+    }
+  };
+
+  return new Promise((resolveDone) => {
+    const pendingChunks: Buffer[] = [];
+    let lineBuffer: Buffer = Buffer.alloc(0);
+    let discarding = false;
+    const queue: Array<{ kind: "line"; data: Buffer } | { kind: "oversized" }> =
+      [];
+    let processing = false;
+    let inputEnded = false;
+    let aborted = false;
+    let paused = false;
+
+    const finalize = async (destroyStdin: boolean) => {
+      input.off("data", onData);
+      input.off("end", onEnd);
+      input.off("error", onAbnormalClose);
+      input.off("close", onInputClose);
+      output.off("error", onAbnormalClose);
+      output.off("close", onAbnormalClose);
+      /* c8 ignore start -- signal handlers only attach on real process stdin */
+      if (input === process.stdin) {
+        process.off("SIGINT", onSignal);
+        process.off("SIGTERM", onSignal);
+      }
+      /* c8 ignore stop */
+      const sid = sessionId;
+      const ver = negotiatedVersion;
+      sessionId = null;
+      serverInitialized = false;
+      await deleteSessionBestEffort(sid, ver);
+      /* c8 ignore start -- stdin destroy only applies to real process stdin signal */
+      if (destroyStdin && input === process.stdin) {
+        process.stdin.destroy();
+      }
+      /* c8 ignore stop */
+      resolveDone();
+    };
+
+    const sliceFromPending = () => {
+      while (
+        !aborted &&
+        queue.length < maxQueuedLines &&
+        pendingChunks.length > 0
+      ) {
+        const chunk = pendingChunks[0];
+        const newline = chunk.indexOf(0x0a);
+        if (discarding) {
+          if (newline === -1) {
+            pendingChunks.shift();
+          } else {
+            discarding = false;
+            const rest = chunk.subarray(newline + 1);
+            if (rest.length > 0) pendingChunks[0] = rest;
+            else pendingChunks.shift();
+          }
+          continue;
+        }
+        if (newline === -1) {
+          pendingChunks.shift();
+          if (lineBuffer.length + chunk.length > maxLineBytes) {
+            lineBuffer = Buffer.alloc(0);
+            discarding = true;
+            queue.push({ kind: "oversized" });
+          } else {
+            lineBuffer =
+              lineBuffer.length > 0
+                ? Buffer.concat([lineBuffer, chunk])
+                : chunk;
+          }
+          continue;
+        }
+        const slice = chunk.subarray(0, newline);
+        const rest = chunk.subarray(newline + 1);
+        if (rest.length > 0) pendingChunks[0] = rest;
+        else pendingChunks.shift();
+        if (lineBuffer.length + slice.length > maxLineBytes) {
+          lineBuffer = Buffer.alloc(0);
+          queue.push({ kind: "oversized" });
+        } else {
+          const line =
+            lineBuffer.length > 0 ? Buffer.concat([lineBuffer, slice]) : slice;
+          lineBuffer = Buffer.alloc(0);
+          queue.push({ kind: "line", data: line });
+        }
+      }
+      if (
+        !aborted &&
+        inputEnded &&
+        pendingChunks.length === 0 &&
+        !discarding &&
+        lineBuffer.length > 0 &&
+        queue.length < maxQueuedLines
+      ) {
+        queue.push({ kind: "line", data: lineBuffer });
+        lineBuffer = Buffer.alloc(0);
+      }
+      onQueueDepth?.(queue.length);
+      if (queue.length >= maxQueuedLines && !paused && !inputEnded) {
+        paused = true;
+        input.pause();
+      } else if (queue.length < maxQueuedLines && paused && !inputEnded) {
+        paused = false;
+        input.resume();
+      }
+    };
+
+    const drainQueue = async () => {
+      if (processing) return;
+      processing = true;
+      try {
+        while (!aborted) {
+          sliceFromPending();
+          const next = queue.shift();
+          if (!next) break;
+          sliceFromPending();
+          if (next.kind === "oversized") {
+            await writeStdout(
+              errorResponse(null, -32600, "Message exceeds maximum size"),
+            );
+            continue;
+          }
+          const stripped =
+            next.data.length > 0 && next.data[next.data.length - 1] === 0x0d
+              ? next.data.subarray(0, -1)
+              : next.data;
+          let rawText: string;
+          let parsed: unknown;
+          try {
+            rawText = decoder.decode(stripped).trim();
+            if (!rawText) continue;
+            parsed = JSON.parse(rawText) as unknown;
+          } catch {
+            await writeStdout(errorResponse(null, -32700, "Parse error"));
+            continue;
+          }
+          const classification = classifyOutgoingPayload(parsed);
+          await forwardPayload(rawText, parsed, classification);
+        }
+      } finally {
+        processing = false;
+      }
+      if (
+        !aborted &&
+        inputEnded &&
+        pendingChunks.length === 0 &&
+        queue.length === 0
+      ) {
+        await finalize(false);
+      }
+    };
+
+    const onData = (chunk: Buffer | string) => {
+      const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, "utf8");
+      if (aborted || bytes.length === 0) return;
+      pendingChunks.push(bytes);
+      sliceFromPending();
+      void drainQueue();
+    };
+
+    const onEnd = () => {
+      inputEnded = true;
+      sliceFromPending();
+      void drainQueue();
+    };
+
+    const onInputClose = () => {
+      if (!inputEnded && !aborted) {
+        onAbnormalClose();
+      }
+    };
+
+    const onAbnormalClose = () => {
+      aborted = true;
+      pendingChunks.length = 0;
+      queue.length = 0;
+      lineBuffer = Buffer.alloc(0);
+      activeController?.abort();
+      void finalize(false);
+    };
+
+    /* c8 ignore start -- signal handlers only trigger on real process stdin */
+    const onSignal = () => {
+      aborted = true;
+      pendingChunks.length = 0;
+      queue.length = 0;
+      lineBuffer = Buffer.alloc(0);
+      activeController?.abort();
+      void finalize(true);
+    };
+    if (input === process.stdin) {
+      process.once("SIGINT", onSignal);
+      process.once("SIGTERM", onSignal);
+    }
+    /* c8 ignore stop */
+
+    input.on("data", onData);
+    input.once("end", onEnd);
+    input.once("error", onAbnormalClose);
+    input.once("close", onInputClose);
+    output.once("error", onAbnormalClose);
+    output.once("close", onAbnormalClose);
   });
 }

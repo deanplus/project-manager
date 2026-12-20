@@ -25,6 +25,8 @@ import {
   type ProjectStatus,
   setProjectMetadata,
   startServer,
+  startMcpHttpServer,
+  runMcpRemote,
   runMcpStdio,
   ValidationError,
 } from "./index.js";
@@ -44,6 +46,7 @@ const booleanFlags = new Set([
   "replace-next",
   "all",
   "stdio",
+  "http",
   "init",
 ]);
 const repeats = new Set([
@@ -172,7 +175,7 @@ const allowedFlags = new Map<string, ReadonlySet<string>>([
   ["at", new Set(["project", "at", "json"])],
   ["export", new Set(["project", "format"])],
   ["migrate", new Set(["json"])],
-  ["mcp", new Set(["stdio", "init"])],
+  ["mcp", new Set(["stdio", "http", "remote", "host", "port", "init", "json"])],
   ["serve", new Set(["port", "host", "open", "no-open", "json"])],
 ]);
 
@@ -233,7 +236,10 @@ const commandHelp: Record<string, [string, string]> = {
     "Apply pending schema migrations to an existing ledger",
     "[--json]",
   ],
-  mcp: ["Start the stdio MCP server", "[--stdio] [--init]"],
+  mcp: [
+    "Start the MCP server (stdio/http) or remote stdio bridge",
+    "[--stdio] [--init] | --http [--host <address>] [--port <number>] [--init] [--json] | --remote <url>",
+  ],
   serve: [
     "Start the local web dashboard",
     "[--port <number>] [--host <address>] [--no-open] [--json]",
@@ -318,6 +324,28 @@ function validateInvocation(command: string[], flags: Flags): string {
   for (const key of Object.keys(flags))
     if (!allowed.has(key))
       throw new ValidationError(`unknown flag for ${action}: --${key}`);
+  if (action === "mcp") {
+    const modeCount = [
+      flags.stdio === true,
+      flags.http === true,
+      flags.remote !== undefined,
+    ].filter(Boolean).length;
+    if (modeCount > 1)
+      throw new ValidationError(
+        "mcp accepts at most one of --stdio, --http, or --remote",
+      );
+    if (flags.remote !== undefined && flags.init === true)
+      throw new ValidationError("mcp --remote cannot be combined with --init");
+    if (
+      flags.http !== true &&
+      (flags.host !== undefined ||
+        flags.port !== undefined ||
+        flags.json === true)
+    )
+      throw new ValidationError(
+        "--host, --port, and --json are only supported with mcp --http",
+      );
+  }
   return action;
 }
 
@@ -453,17 +481,39 @@ export function run(
     return;
   }
   const action = validateInvocation(command, flags);
+  const json = flags.json === true;
+  if (action === "mcp") {
+    if (flags.remote !== undefined) {
+      return runMcpRemote({ url: stringFlag(flags, "remote", true)! });
+    }
+    if (flags.http === true) {
+      const port =
+        flags.port !== undefined ? numberFlag(flags, "port", 3100) : undefined;
+      const host = stringFlag(flags, "host");
+      return startMcpHttpServer({
+        host,
+        port,
+        init: flags.init === true,
+      }).then((instance) => {
+        if (json) {
+          write(
+            `${JSON.stringify({ url: instance.url, healthUrl: instance.healthUrl, host: instance.host, port: instance.port, authRequired: instance.authRequired })}\n`,
+          );
+        } else {
+          write(
+            `MCP HTTP server running at ${instance.url} (auth: ${instance.authRequired ? "enabled" : "disabled"})\n`,
+          );
+        }
+        return instance;
+      });
+    }
+    return runMcpStdio({ init: flags.init === true });
+  }
   const db = readOnlyActions.has(action)
     ? openLedger(undefined, { readonly: true })
     : action === "migrate"
       ? openLedger(undefined, { mustExist: true, allowMigrate: true })
-      : action === "mcp"
-        ? openLedger(undefined, {
-            mustExist: flags.init !== true,
-            allowMigrate: flags.init === true,
-          })
-        : openLedger();
-  const json = flags.json === true;
+      : openLedger();
   try {
     switch (action) {
       case "next": {
@@ -744,14 +794,6 @@ export function run(
         break;
       }
 
-      case "mcp": {
-        return runMcpStdio({
-          db,
-          dbPath: databasePath(),
-          closeDbOnExit: true,
-        });
-      }
-
       case "serve": {
         const port =
           flags.port !== undefined
@@ -772,7 +814,7 @@ export function run(
       }
     }
   } finally {
-    if (action !== "serve" && action !== "mcp") {
+    if (action !== "serve") {
       db.close();
     }
   }
@@ -784,7 +826,19 @@ if (
   import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href
 ) {
   try {
-    await run(process.argv.slice(2));
+    const result = await run(process.argv.slice(2));
+    if (
+      result &&
+      typeof result === "object" &&
+      "close" in result &&
+      typeof (result as { close?: unknown }).close === "function"
+    ) {
+      const shutdown = () => {
+        void (result as { close: () => Promise<void> }).close();
+      };
+      process.once("SIGINT", shutdown);
+      process.once("SIGTERM", shutdown);
+    }
   } catch (error) {
     console.error(error instanceof Error ? error.message : String(error));
     process.exitCode = 1;

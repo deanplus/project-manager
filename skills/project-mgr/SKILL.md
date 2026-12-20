@@ -5,9 +5,12 @@ description: Manage project status with the local-first project-mgr CLI. Use whe
 
 # project-mgr
 
-## CLI selection
+## Interface selection (MCP vs. local CLI)
 
-Prefer an installed `pmgr`: locate it with `command -v pmgr` and check the installed package metadata/documentation for the required version and capabilities. This source revision supports `-h` / `--help`, `help [command]`, and `-v` / `-V` / `--version` / `version` without opening the database. Older installed releases may not support these flags; inspect their package metadata instead. In a source checkout, use `pnpm pmgr` only when the local dependencies are already installed and the package manager is available without downloading it.
+1. **MCP mode (preferred when a `project-mgr` MCP server is connected)**: If your client exposes the `project-mgr` MCP tools (`list_projects`, `get_current`, `list_open_work`, `list_todos`, `get_history`, `get_status_at`, `get_entry`, `set_project`, `add_status`, `create_todo`, `update_todo`, `convert_next_step`, `complete_entry`, `revoke_completion`), use those MCP tools directly instead of running local `pmgr` CLI commands—especially on remote clients whose authoritative ledger lives on another host (such as a Mac mini over LAN).
+   - Quick CLI-to-MCP mapping: `pmgr next` → `list_open_work`, `pmgr current` → `get_current`, `pmgr projects`/`list` → `list_projects`, `pmgr todos` → `list_todos`, `pmgr history` → `get_history`, `pmgr at` → `get_status_at`, `pmgr set-project` → `set_project`, `pmgr add` → `add_status`, `pmgr todo-add` → `create_todo`, `pmgr todo-update` → `update_todo`, `pmgr todo-convert` → `convert_next_step`, `pmgr complete` → `complete_entry`, `pmgr revoke-completion` → `revoke_completion`.
+   - Apply the exact same reconcile-before-write workflow (`list_open_work` → `add_status` → `list_open_work`) and conservative uncertain-outcome recovery (`get_current` + `list_todos` + complete paged `get_history`) via MCP tools.
+2. **Local CLI mode (on the host owning the SQLite file)**: Prefer an installed `pmgr`: locate it with `command -v pmgr` and check the installed package metadata/documentation for the required version and capabilities. This source revision supports `-h` / `--help`, `help [command]`, and `-v` / `-V` / `--version` / `version` without opening the database. Older installed releases may not support these flags; inspect their package metadata instead. In a source checkout, use `pnpm pmgr` only when the local dependencies are already installed and the package manager is available without downloading it. Bulk `import`, `export`, `migrate`, and `serve` remain local CLI operations on the ledger host.
 
 Do not automatically install or upgrade dependencies, or fall back to `npx` / `npm exec`. If no usable CLI is available, report the missing executable, dependency, or capability and the setup needed. Perform installation or upgrades only when the user authorizes that setup.
 
@@ -223,15 +226,24 @@ Raw `nextSteps`, `nextTodoUids`, and `nextTodos` retain their existing meaning.
 live Todo status. Project current state still comes from the latest snapshot.
 Export emits version 5 whenever Todos are present, including null metadata; without Todos, existing version 2/3/4 selection remains. Import/export never carries, reuses, or closes work.
 
-## Local stdio MCP server (`pmgr mcp`)
+## MCP server modes (`pmgr mcp`)
 
-For sandboxed desktop clients that support local stdio MCP (such as macOS Gemini App: **Custom > Connected Apps > + Custom > Local MCP**), launch `pmgr mcp --stdio` using explicit absolute paths so it does not depend on shell `PATH` or a redirected `$HOME`:
+`pmgr mcp` supports three mutually exclusive transport modes:
 
-- **Command**: absolute path to Node.js 22+ (for example `/Users/<user>/.nvm/versions/node/v22.23.1/bin/node`)
-- **Args**: `["/absolute/path/to/project-mgr/dist/cli.js", "mcp", "--stdio"]`
-- **Env**: `PMGR_DB_PATH=/absolute/path/to/project-mgr.sqlite`
+1. **Local stdio server (`pmgr mcp [--stdio] [--init]`)** — for sandboxed desktop clients running on the ledger host (e.g., macOS Gemini App **Custom > Connected Apps > + Custom > Local MCP**):
+   - **Command**: absolute path to Node.js 22+
+   - **Args**: `["/absolute/path/to/project-mgr/dist/cli.js", "mcp", "--stdio"]`
+   - **Env**: `PMGR_DB_PATH=/absolute/path/to/project-mgr.sqlite`
+2. **Streamable HTTP server (`pmgr mcp --http [--host <addr>] [--port <n>] [--init] [--json]`)** — for hosting a single authoritative ledger on a LAN server (default `127.0.0.1:3100`, endpoints `POST /mcp`, `DELETE /mcp`, and lightweight `GET /health` liveness):
+   - Non-loopback bindings require `PMGR_MCP_TOKEN` (at least 32 printable non-whitespace ASCII characters, never passed as a CLI flag) and a file-backed `PMGR_DB_PATH` (not `:memory:`). When loading from a `0600` env file via Node `--env-file`, write the literal generated token (Node `--env-file` does not expand shell `$()`).
+   - Negotiates Streamable HTTP versions `2025-11-25`, `2025-06-18`, and `2025-03-26` (excluding `2024-11-05`), rejects browser `Origin` headers with `403`, and returns `405` on `GET /mcp`.
+3. **Remote stdio-to-HTTP bridge (`pmgr mcp --remote <url>`)** — for stdio-only clients connecting to a remote `pmgr mcp --http` server without opening any local SQLite database:
+   - **Command**: absolute path to Node.js 22+
+   - **Args**: `["/absolute/path/to/project-mgr/dist/cli.js", "mcp", "--remote", "http://<host>:3100/mcp"]`
+   - **Env**: `PMGR_MCP_TOKEN=<literal-token>` (optional `PMGR_MCP_MAX_RESPONSE_BYTES`, default 16 MiB)
+   - Targets JSON-response Streamable HTTP (`pmgr mcp --http`), disables redirects, validates JSON-RPC 2.0 envelopes strictly, and transparently recovers once on server-confirmed `404` expired-session errors (never retrying timeouts or `5xx`).
 
-`pmgr mcp` fails closed when the target database is missing, empty, or not at schema version 6 (pass `--init` only when intentionally initializing a brand-new ledger; run `pmgr migrate` to upgrade an existing older ledger). Startup diagnostics go to `stderr`; `stdout` is strictly reserved for JSON-RPC 2.0 frames.
+`pmgr mcp` (`--stdio` / `--http`) fails closed when the target database is missing, empty, or not at schema version 6 (pass `--init` only when intentionally initializing a brand-new ledger; run `pmgr migrate` to upgrade an existing older ledger). Startup diagnostics on `--stdio` and `--remote` go to `stderr`; `stdout` is strictly reserved for JSON-RPC 2.0 frames.
 
 MCP tools (`list_projects`, `get_current`, `list_open_work`, `list_todos`, `get_history`, `get_status_at`, `get_entry`, `set_project`, `add_status`, `create_todo`, `update_todo`, `convert_next_step`, `complete_entry`, `revoke_completion`) share the same domain rules as the CLI, with two key safeguards:
 
