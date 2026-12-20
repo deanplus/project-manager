@@ -1948,16 +1948,16 @@ function buildRemoteHeaders(
 function sanitizeRemoteValidationMessage(
   raw: string,
   token: string | null,
+  sessionId: string | null,
 ): string {
-  // Remove non-whitespace control characters first so a control-split token is
-  // reconstituted and scrubbed rather than reassembled after redaction.
+  // Remove control and format characters before redaction so even credentials
+  // split by terminal controls or invisible characters are scrubbed.
   let cleaned = raw
-    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, "")
-    .replace(/[\t\r\n]+/g, " ")
+    .replace(/[\p{Cc}\p{Cf}]/gu, "")
     .replace(/\s+/g, " ")
     .trim();
-  if (token) {
-    cleaned = cleaned.split(token).join("<redacted>");
+  for (const credential of [token, sessionId]) {
+    if (credential) cleaned = cleaned.split(credential).join("<redacted>");
   }
   if (cleaned.length > 500) {
     cleaned = `${cleaned.slice(0, 497)}...`;
@@ -1969,6 +1969,7 @@ async function readLimitedResponseText(
   res: Response,
   maxBytes: number,
   signal: AbortSignal,
+  preserveBom = false,
 ): Promise<string> {
   const lengthHeader = res.headers.get("content-length");
   if (lengthHeader !== null && /^\d+$/.test(lengthHeader)) {
@@ -2015,7 +2016,10 @@ async function readLimitedResponseText(
     combined.set(chunk, offset);
     offset += chunk.byteLength;
   }
-  return new TextDecoder("utf-8", { fatal: true }).decode(combined);
+  return new TextDecoder("utf-8", {
+    fatal: true,
+    ignoreBOM: preserveBom,
+  }).decode(combined);
 }
 
 const safeTransportCodes = new Set([
@@ -2795,8 +2799,9 @@ export async function callRemoteMcpTool<T = unknown>(
   options: CallRemoteMcpToolOptions<T>,
 ): Promise<T> {
   const { targetUrl } = validateRemoteUrl(options.url);
-  const rawToken =
-    options.token !== undefined ? options.token : process.env.PMGR_MCP_TOKEN;
+  // The caller resolves credentials together with the URL. Never attach an
+  // ambient token to a URL supplied independently to this helper.
+  const rawToken = options.token;
   const token =
     typeof rawToken === "string" ? validateMcpToken(rawToken, false) : null;
   const maxResponseBytes = resolveMaxResponseBytes(options.maxResponseBytes);
@@ -2944,6 +2949,7 @@ export async function callRemoteMcpTool<T = unknown>(
           res,
           maxResponseBytes,
           signal,
+          true,
         );
         if (body.length !== 0) {
           throw new RemoteResponseValidationError(
@@ -3063,6 +3069,7 @@ export async function callRemoteMcpTool<T = unknown>(
     const result = callParsed.result;
     if (
       !isPlainObject(result) ||
+      (result.isError !== undefined && typeof result.isError !== "boolean") ||
       !Array.isArray(result.content) ||
       result.content.length === 0 ||
       !isPlainObject(result.content[0]) ||
@@ -3076,7 +3083,11 @@ export async function callRemoteMcpTool<T = unknown>(
 
     if (result.isError === true) {
       throw new ValidationError(
-        sanitizeRemoteValidationMessage(result.content[0].text, token),
+        sanitizeRemoteValidationMessage(
+          result.content[0].text,
+          token,
+          sessionId,
+        ),
       );
     }
 

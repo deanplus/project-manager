@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import {
   closeSync,
   mkdtempSync,
   mkdirSync,
   openSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import {
@@ -16,6 +17,8 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import {
   callRemoteMcpTool,
   databasePath,
@@ -266,6 +269,22 @@ test("config file reading, strict parsing, precedence, credential binding, and z
         await assert.rejects(() => execCli(["current"]), /not a regular file/);
       },
     );
+    rmSync(badDefaultDir, { recursive: true });
+    symlinkSync(join(dir, "missing-file"), badDefaultDir);
+    await withEnv(
+      {
+        HOME: cleanHome,
+        PMGR_DB_PATH: undefined,
+        PMGR_REMOTE_URL: undefined,
+        PMGR_CONFIG_PATH: undefined,
+      },
+      async () => {
+        await assert.rejects(
+          () => execCli(["add", "--project", "p", "--summary", "s"]),
+          /Cannot read project-mgr config.*ENOENT/,
+        );
+      },
+    );
 
     // 5. Strict .env syntax & semantic errors + zero-leak verification.
     const invalidConfigs: Array<[Buffer | string, RegExp]> = [
@@ -488,6 +507,30 @@ test("config file reading, strict parsing, precedence, credential binding, and z
         },
         async () => {
           assert.equal(await execCli(["current", "--json"]), "[]\n");
+        },
+      );
+      // Verify the real executable path uses the central config in a fresh process.
+      await withEnv(
+        {
+          HOME: defaultCfgHome,
+          PMGR_DB_PATH: undefined,
+          PMGR_REMOTE_URL: undefined,
+          PMGR_CONFIG_PATH: undefined,
+          PMGR_MCP_TOKEN: undefined,
+        },
+        async () => {
+          const { stdout, stderr } = await promisify(execFile)(
+            process.execPath,
+            [
+              "--import",
+              "tsx",
+              fileURLToPath(new URL("../src/cli.ts", import.meta.url)),
+              "current",
+              "--json",
+            ],
+          );
+          assert.equal(stdout, "[]\n");
+          assert.equal(stderr, "");
         },
       );
       // (e) Local-only commands fail closed in remote mode.
@@ -1229,6 +1272,18 @@ test("callRemoteMcpTool protocol boundaries, early session cleanup, fault inject
       }),
     /HTTP 202 response must have an empty body/,
   );
+  await assert.rejects(
+    () =>
+      callRemoteMcpTool({
+        url: "http://127.0.0.1:3100/mcp",
+        toolName: "get_current",
+        token: null,
+        fetchImpl: makeAfterInitFetch(
+          async () => new Response("\ufeff", { status: 202 }),
+        ),
+      }),
+    /HTTP 202 response must have an empty body/,
+  );
 
   // 4. tools/call pre-commit rejections vs uncertain-write failures (never retried!) + zero-leak error boundaries.
   const okNotif = async () => new Response(null, { status: 202 });
@@ -1285,6 +1340,15 @@ test("callRemoteMcpTool protocol boundaries, early session cleanup, fault inject
 
   // Post-dispatch uncertain write failures MUST include uncertain write notice, never retry, never leak token.
   const uncertainCases: Array<[() => Promise<Response>, RegExp]> = [
+    [
+      async () =>
+        makeJsonResponse({
+          jsonrpc: "2.0",
+          id: 2,
+          result: { isError: "true", content: [{ type: "text", text: "{}" }] },
+        }),
+      /invalid tool result/,
+    ],
     [async () => new Response(secretToken, { status: 502 }), /HTTP 502/],
     [async () => makeJsonResponse(`{bad ${secretToken}`), /invalid JSON/],
     [
@@ -1357,23 +1421,35 @@ test("callRemoteMcpTool protocol boundaries, early session cleanup, fault inject
   }
 
   // Non-mutating error omits uncertain write notice & default without validateResult returns raw payload.
-  const rawRes = await callRemoteMcpTool({
-    url: "http://127.0.0.1:3100/mcp",
-    toolName: "get_current",
-    token: undefined,
-    fetchImpl: makeAfterInitFetch(okNotif, async () =>
+  const rawRes = await withEnv({ PMGR_MCP_TOKEN: secretToken }, () => {
+    const mock = makeAfterInitFetch(okNotif, async () =>
       makeJsonResponse({
         jsonrpc: "2.0",
         id: 2,
         result: { content: [{ type: "text", text: "[]" }] },
       }),
-    ),
+    );
+    return callRemoteMcpTool({
+      url: "http://127.0.0.1:3100/mcp",
+      toolName: "get_current",
+      token: undefined,
+      fetchImpl: (input, init) => {
+        assert.equal(new Headers(init?.headers).has("Authorization"), false);
+        return mock(input, init);
+      },
+    });
   });
   assert.deepEqual(rawRes, []);
 
   // 5. isError sanitization: control-char-split token is scrubbed, long message truncated to 500, blank falls back.
   const splitToken = `${secretToken.slice(0, 10)}\u0000\u0007${secretToken.slice(10)}`;
   for (const [rawText, check] of [
+    [
+      `${secretToken.slice(0, 10)}\t\u0085\u200b${secretToken.slice(10)} sid-ok`,
+      (msg: string) => {
+        assert.equal(msg, "<redacted> <redacted>");
+      },
+    ],
     [
       `invalid field:\n${splitToken}\tok`,
       (msg: string) => {
@@ -1535,6 +1611,74 @@ test("callRemoteMcpTool protocol boundaries, early session cleanup, fault inject
       async () => {
         // Malformed domain payloads rejected cleanly (mutating ones include uncertain write notice).
         const badPayloads: Array<[string[], unknown, boolean]> = [
+          [
+            ["next", "--json"],
+            [{ kind: "unknown", title: "x", pinned: true }],
+            false,
+          ],
+          [
+            ["next", "--json"],
+            [
+              {
+                kind: "todo",
+                uid: "u",
+                title: "t",
+                project: null,
+                pinned: false,
+                pinIndex: 1,
+                entryUid: null,
+                startAt: null,
+                dueAt: null,
+                content: null,
+                createdAt: "2026-08-01T00:00:00Z",
+              },
+            ],
+            false,
+          ],
+          [
+            ["history", "--json"],
+            [
+              {
+                id: 1,
+                uid: "u",
+                project: "p",
+                status: "active",
+                summary: "s",
+                occurredAt: "2026-08-01T00:00:00Z",
+              },
+            ],
+            false,
+          ],
+          [
+            ["todo-add", "--title", "t", "--json"],
+            {
+              uid: "u",
+              title: "t",
+              status: "open",
+              project: null,
+              entryUid: null,
+              startAt: null,
+              dueAt: null,
+              content: null,
+              createdAt: "2026-08-01T00:00:00Z",
+              completedAt: null,
+            },
+            true,
+          ],
+          [
+            ["complete", "--entry", "1", "--by", "2", "--json"],
+            {
+              uid: "u",
+              targetUid: "a",
+              byUid: "b",
+              previousUid: null,
+              action: "complete",
+              recordedAt: "2026-08-01T00:00:00Z",
+              source: "human",
+              reason: 42,
+            },
+            true,
+          ],
           [["current", "--json"], [{}], false],
           [
             ["current", "--json"],

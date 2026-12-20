@@ -62,7 +62,7 @@ then show its history.
 
 The agent should query before writing and ask for missing required values such as the project name, status, or summary.
 
-The skill uses the same `PMGR_DB_PATH` behavior as the CLI: it defaults to `~/.local/share/project-mgr/project-mgr.sqlite`; set an absolute path to work in another ledger. For manual or exploratory work, use a dedicated database such as `PMGR_DB_PATH=/tmp/project-mgr-skill-test.sqlite` rather than the default ledger.
+The skill uses the CLI's target resolution, including native remote mode described below. With no environment override or central config, it defaults to `~/.local/share/project-mgr/project-mgr.sqlite`. For manual or exploratory work, unset `PMGR_REMOTE_URL` and use a dedicated database such as `PMGR_DB_PATH=/tmp/project-mgr-skill-test.sqlite`.
 
 ## Build from source
 
@@ -573,6 +573,8 @@ Security and protocol contract:
 
 For shell-capable agents, Agent Skills, scripts, and terminals, standard `pmgr` commands (`current`, `history`, `next`, `todos`, `projects`, `list`, `at`, `set-project`, `add`, `todo-add`, `todo-update`, `todo-convert`, `complete`, `revoke-completion`) can talk directly to a remote `pmgr mcp --http` server without configuring MCP in each client.
 
+Native CLI remote support was added after the 0.6.0 release. Before running ledger commands against a remote target, verify that `pmgr --help` lists both `PMGR_REMOTE_URL` and `PMGR_CONFIG_PATH`; install a build with this capability if needed.
+
 Create a `0600` config file at `~/.config/project-mgr/config.env` (overrideable via `PMGR_CONFIG_PATH`):
 
 ```dotenv
@@ -586,5 +588,5 @@ Rules and boundaries:
 
 - **Precedence & strict credential binding**: Setting both `PMGR_DB_PATH` and `PMGR_REMOTE_URL` fails closed. Explicit `PMGR_DB_PATH` bypasses `config.env` (keeping isolated test runs deterministic). `PMGR_REMOTE_URL` and `PMGR_MCP_TOKEN` are strictly bound to the same source (`config.env` never attaches an ambient `PMGR_MCP_TOKEN`, and env `PMGR_REMOTE_URL` never reads a token from `config.env`).
 - **Fail-closed config loading**: Config files must be regular files (<= 64 KiB, valid UTF-8, allowed keys `PMGR_REMOTE_URL`, `PMGR_MCP_TOKEN`, `PMGR_MCP_MAX_RESPONSE_BYTES`, `PMGR_DB_PATH`, no duplicate or unknown keys, no relative `PMGR_DB_PATH`). Keep permissions `0600` and use plaintext HTTP only on a trusted private LAN or behind TLS/Tailscale.
-- **No automatic write retries**: Each remote CLI command opens a short-lived MCP session, runs the tool call once, validates required response fields, and deletes the session on exit. Pre-execution rejections (`401`/`403`/`413`/validation errors) fail cleanly; post-dispatch transport/5xx/malformed errors on writes report an uncertain write outcome without retrying.
-- **Remote boundaries**: `add --description` and `add --notes` are rejected in remote mode (use `pmgr set-project` separately to preserve atomicity). Remote `--project` filters apply canonical slug validation, and request bodies are bounded by the server's 128 KiB MCP limit. Host-local commands (`import`, `export`, `migrate`, `serve`) fail closed in remote mode; run them on the ledger host or set `PMGR_DB_PATH`. `pmgr --help`, `pmgr --version`, and `pmgr mcp` do not read `config.env`.
+- **No automatic write retries**: Each remote CLI command opens a short-lived MCP session, runs the tool call once, validates required response fields, and attempts to delete the session in `finally`. The server expires sessions whose cleanup fails. Pre-execution rejections (`401`/`403`/`413`/validation errors) fail cleanly; post-dispatch transport/5xx/malformed errors on writes report an uncertain write outcome without retrying.
+- **Remote boundaries**: `add --description` and `add --notes` are rejected in remote mode (use `pmgr set-project` separately to preserve atomicity). Optional remote `--project` filters apply canonical slug validation, and request bodies are bounded by the server's 128 KiB MCP limit. Host-local commands (`import`, `export`, `migrate`, `serve`) fail closed in remote mode; run them on the ledger host or set `PMGR_DB_PATH`. `pmgr --help`, `pmgr --version`, and `pmgr mcp` do not read `config.env`.

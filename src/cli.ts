@@ -3,6 +3,7 @@ import {
   closeSync,
   constants,
   fstatSync,
+  lstatSync,
   openSync,
   readFileSync,
   readSync,
@@ -697,7 +698,10 @@ function loadConfigFile(
   } catch (error) {
     const code = readErrnoCode(error);
     if (!required && code === "ENOENT") {
-      return null;
+      // A dangling config symlink is a broken configuration, not an absent
+      // configuration. Falling back could direct a write to the local ledger.
+      if (lstatSync(configPath, { throwIfNoEntry: false }) === undefined)
+        return null;
     }
     throw new ValidationError(
       `Cannot read project-mgr config at ${configPath} (${code})`,
@@ -791,6 +795,30 @@ function isNullableString(value: unknown): value is string | null {
   return value === null || typeof value === "string";
 }
 
+function isOptionalString(value: unknown): boolean {
+  return value === undefined || typeof value === "string";
+}
+
+function isStringList(value: unknown): boolean {
+  return (
+    Array.isArray(value) && value.every((item) => typeof item === "string")
+  );
+}
+
+function isIndex(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0;
+}
+
+function isTodoStatus(value: unknown): value is Todo["status"] {
+  return value === "open" || value === "completed" || value === "cancelled";
+}
+
+function isSource(value: unknown): value is Source {
+  return (
+    typeof value === "string" && (sources as readonly string[]).includes(value)
+  );
+}
+
 function isProjectStatus(value: unknown): value is ProjectStatus {
   return (
     typeof value === "string" && (statuses as readonly string[]).includes(value)
@@ -807,12 +835,40 @@ function isStatusEntry(value: unknown): value is StatusEntry {
     isProjectStatus(value.status) &&
     isNonEmptyString(value.summary) &&
     isNonEmptyString(value.occurredAt) &&
+    isNonEmptyString(value.recordedAt) &&
+    isSource(value.source) &&
+    isStringList(value.blockers) &&
+    isStringList(value.nextSteps) &&
+    isStringList(value.decisions) &&
+    isStringList(value.tags) &&
+    isOptionalString(value.progress) &&
+    isOptionalString(value.externalRef) &&
+    isOptionalString(value.nextStepsSourceUid) &&
+    (value.nextTodoUids === undefined || isStringList(value.nextTodoUids)) &&
+    (value.nextTodos === undefined ||
+      (Array.isArray(value.nextTodos) &&
+        value.nextTodos.every(
+          (todo: unknown) =>
+            isPlainObject(todo) &&
+            isNonEmptyString(todo.uid) &&
+            isNonEmptyString(todo.title) &&
+            isTodoStatus(todo.status) &&
+            isNullableString(todo.project),
+        ))) &&
     (value.effectiveStatus === undefined ||
       isProjectStatus(value.effectiveStatus)) &&
+    (value.isCurrent === undefined || typeof value.isCurrent === "boolean") &&
+    (value.openWork === undefined ||
+      (Array.isArray(value.openWork) &&
+        value.openWork.every(isOpenWorkItem))) &&
     (value.completedBy === undefined ||
       (isPlainObject(value.completedBy) &&
         typeof value.completedBy.id === "number" &&
-        Number.isInteger(value.completedBy.id)))
+        Number.isInteger(value.completedBy.id) &&
+        isNonEmptyString(value.completedBy.uid) &&
+        isNonEmptyString(value.completedBy.summary) &&
+        isNonEmptyString(value.completedBy.occurredAt) &&
+        isNonEmptyString(value.completedBy.recordedAt)))
   );
 }
 
@@ -829,9 +885,7 @@ function isOpenWorkItem(value: unknown): value is OpenWorkItem {
       isNullableString(value.startAt) &&
       isNullableString(value.dueAt) &&
       isNullableString(value.content) &&
-      (value.pinIndex === null ||
-        (typeof value.pinIndex === "number" &&
-          Number.isInteger(value.pinIndex))) &&
+      (value.pinned ? isIndex(value.pinIndex) : value.pinIndex === null) &&
       isNonEmptyString(value.createdAt)
     );
   }
@@ -839,12 +893,9 @@ function isOpenWorkItem(value: unknown): value is OpenWorkItem {
     return (
       isNonEmptyString(value.project) &&
       isNonEmptyString(value.entryUid) &&
-      typeof value.stepIndex === "number" &&
-      Number.isInteger(value.stepIndex) &&
-      value.stepIndex >= 0 &&
+      isIndex(value.stepIndex) &&
       value.pinned === true &&
-      typeof value.pinIndex === "number" &&
-      Number.isInteger(value.pinIndex)
+      isIndex(value.pinIndex)
     );
   }
   return false;
@@ -881,11 +932,10 @@ function isTodo(value: unknown): value is Todo {
   return (
     isNonEmptyString(value.uid) &&
     isNonEmptyString(value.title) &&
-    (value.status === "open" ||
-      value.status === "completed" ||
-      value.status === "cancelled") &&
+    isTodoStatus(value.status) &&
     isNullableString(value.project) &&
     isNullableString(value.entryUid) &&
+    (value.stepIndex === null || isIndex(value.stepIndex)) &&
     isNullableString(value.startAt) &&
     isNullableString(value.dueAt) &&
     isNullableString(value.content) &&
@@ -903,8 +953,8 @@ function isCompletionEvent(value: unknown): value is CompletionEvent {
     isNullableString(value.previousUid) &&
     (value.action === "complete" || value.action === "revoke") &&
     isNonEmptyString(value.recordedAt) &&
-    typeof value.source === "string" &&
-    (sources as readonly string[]).includes(value.source)
+    isSource(value.source) &&
+    isOptionalString(value.reason)
   );
 }
 
