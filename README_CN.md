@@ -27,8 +27,7 @@ npx --yes --package project-mgr pmgr --help
 ```
 
 > [!NOTE]
-> 已发布的 npm `0.6.0` 包含本地 CLI、Web 看板（`pmgr serve`）、只读防呆 / `pmgr migrate` 以及 MCP（`--stdio`、`--http`、`--remote`）。**原生 CLI 远程模式**（`config.env` / `PMGR_REMOTE_URL`）尚未包含在 npm `0.6.0` 中，需要从包含该能力的提交/版本构建（详见[原生 CLI 远程模式](#2-在客户端机器配置原生-cli-远程模式)）。
-> 已发布的 `0.6.0` 也会忽略 `config.env` 中的本地数据库路径。依赖 `PMGR_CONFIG_PATH`、`config.env` 或 `PMGR_REMOTE_URL` 选择任何账本时，请在运行账本命令前确认实际调用的命令的帮助中同时包含 `PMGR_REMOTE_URL` 和 `PMGR_CONFIG_PATH`。明确选择本地 SQLite 账本时，请指定 `PMGR_DB_PATH` 并取消设置 `PMGR_REMOTE_URL`。
+> **原生 CLI 远程模式**（`config.env` / `PMGR_REMOTE_URL`）需要 **`project-mgr` 0.7.0+**（详见[原生 CLI 远程模式](#2-在客户端机器配置原生-cli-远程模式)）。旧版本（`<= 0.6.0`）会忽略 `config.env`、`PMGR_CONFIG_PATH` 和 `PMGR_REMOTE_URL`，包括 `config.env` 中的本地数据库路径。依赖 `PMGR_CONFIG_PATH`、`config.env` 或 `PMGR_REMOTE_URL` 选择任何账本时，请在运行账本命令前确认实际调用的命令的帮助中同时包含 `PMGR_REMOTE_URL` 和 `PMGR_CONFIG_PATH`。明确选择本地 SQLite 账本时，请指定 `PMGR_DB_PATH` 并取消设置 `PMGR_REMOTE_URL`。
 
 ### 2. 在隔离的演示账本中快速体验
 
@@ -310,7 +309,7 @@ pmgr migrate --json
 
 安装分为**两步**：
 
-1. 安装 `pmgr` CLI 可执行文件（已发布 `0.6.0` 功能用 `npm install --global project-mgr`；如需原生 CLI 远程模式，则从包含该能力的提交/版本构建）。
+1. 安装 `pmgr` CLI 可执行文件（`0.7.0+` 使用 `npm install --global project-mgr`，或从源码构建）。
 2. 通过 [skills CLI](https://skills.sh/docs/cli) 安装 Agent Skill 说明文档（注意：`npx skills add` **只安装 `SKILL.md` 说明，不会安装 `pmgr` 命令本身**）：
    ```bash
    npx skills add deanplus/project-manager
@@ -325,7 +324,7 @@ pmgr migrate --json
 下一步补充集成测试。
 ```
 
-**为何 `SKILL.md` 禁止未经授权的 `npx` 临时下载**：无人值守的 `npx --yes` 可能静默切换版本（例如本机需要远程版构建却回退到 npm `0.6.0`）、在离线/沙箱环境中拉取原生依赖 `better-sqlite3` 失败，或触发意外的 schema 升级。缺少 `pmgr` 或能力不足时，Agent 会先停下来询问你是安装/升级还是显式授权一次 `npx` 运行，并在操作账本前对**实际调用的可执行命令**执行 `--help` 能力检查。详见 [skills/project-mgr/SKILL.md](skills/project-mgr/SKILL.md)。
+**为何 `SKILL.md` 禁止未经授权的 `npx` 临时下载**：无人值守的 `npx --yes` 可能静默切换版本（例如回退到忽略 `config.env` 和 `PMGR_REMOTE_URL` 的 `<= 0.6.0` 旧版本）、在离线/沙箱环境中拉取原生依赖 `better-sqlite3` 失败，或触发意外的 schema 升级。缺少 `pmgr` 或能力不足时，Agent 会先停下来询问你是安装/升级还是显式授权一次 `npx` 运行，并在操作账本前对**实际调用的可执行命令**执行 `--help` 能力检查。详见 [skills/project-mgr/SKILL.md](skills/project-mgr/SKILL.md)。
 
 ### 方式 B：局域网 / 多设备共享账本
 
@@ -358,7 +357,7 @@ openssl rand -hex 32
 #### 2. 在客户端机器配置原生 CLI 远程模式
 
 > [!IMPORTANT]
-> **版本说明**：原生 CLI 远程模式（`config.env` / `PMGR_REMOTE_URL`）尚未包含在已发布的 npm `0.6.0` 包中，需从包含远程 CLI 能力的提交/版本构建（`pnpm install --frozen-lockfile && pnpm build`，随后执行 `node /absolute/path/to/project-mgr/dist/cli.js` 或链接到 `PATH`）。执行远程账本操作前，请先确认**实际调用的命令**执行 `--help` 时同时列出 `PMGR_REMOTE_URL` 与 `PMGR_CONFIG_PATH`。
+> **版本说明**：原生 CLI 远程模式（`config.env` / `PMGR_REMOTE_URL`）需要 **`project-mgr` 0.7.0+**（或通过 `pnpm install --frozen-lockfile && pnpm build` 从源码构建）。旧版本（`<= 0.6.0`）会忽略 `config.env`、`PMGR_CONFIG_PATH` 与 `PMGR_REMOTE_URL`。执行远程或基于配置文件选择账本的命令前，请先确认**实际调用的命令**执行 `--help` 时同时列出 `PMGR_REMOTE_URL` 与 `PMGR_CONFIG_PATH`。
 
 使用支持远程 CLI 的构建后，全部 13 个日常读写命令（`current`、`history`、`next`、`todos`、`projects`/`list`、`at`、`set-project`、`add`、`todo-add`、`todo-update`、`todo-convert`、`complete`、`revoke-completion`）只需一个配置文件即可直连 `pmgr mcp --http`，无需在各个 AI 客户端中配置 MCP。
 

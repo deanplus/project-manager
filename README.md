@@ -27,8 +27,7 @@ npx --yes --package project-mgr pmgr --help
 ```
 
 > [!NOTE]
-> The published npm `0.6.0` package includes the local CLI, Web Dashboard (`pmgr serve`), read-only guard / `pmgr migrate`, and MCP (`--stdio`, `--http`, `--remote`). **Native CLI remote mode** (`config.env` / `PMGR_REMOTE_URL`) is not yet in npm `0.6.0` and requires a build from a revision/release that includes CLI remote support (see [Native CLI remote mode](#2-connect-client-machines-via-native-cli-remote-mode)).
-> Released `0.6.0` also ignores local database paths in `config.env`. When relying on `PMGR_CONFIG_PATH`, `config.env`, or `PMGR_REMOTE_URL` to select any ledger, check the exact command's help for both `PMGR_REMOTE_URL` and `PMGR_CONFIG_PATH` before running ledger commands. For an explicitly selected local SQLite ledger, use `PMGR_DB_PATH` with `PMGR_REMOTE_URL` unset.
+> **Native CLI remote mode** (`config.env` / `PMGR_REMOTE_URL`) requires **`project-mgr` 0.7.0+** (see [Native CLI remote mode](#2-connect-client-machines-via-native-cli-remote-mode)). Older releases (`<= 0.6.0`) ignore `config.env`, `PMGR_CONFIG_PATH`, and `PMGR_REMOTE_URL`, including local database paths in `config.env`. When relying on `PMGR_CONFIG_PATH`, `config.env`, or `PMGR_REMOTE_URL` to select any ledger, check the exact command's help for both `PMGR_REMOTE_URL` and `PMGR_CONFIG_PATH` before running ledger commands. For an explicitly selected local SQLite ledger, use `PMGR_DB_PATH` with `PMGR_REMOTE_URL` unset.
 
 ### 2. Try in an isolated sandbox ledger
 
@@ -310,7 +309,7 @@ Shell-capable agents (Codex, Claude Code, Antigravity, etc.) work best by callin
 
 Installation has **two separate steps**:
 
-1. Install the `pmgr` CLI executable (`npm install --global project-mgr` for released `0.6.0` features, or build from a remote-capable revision for native CLI remote mode).
+1. Install the `pmgr` CLI executable (`npm install --global project-mgr` for `0.7.0+`, or build from source).
 2. Install the Agent Skill instructions using the [skills CLI](https://skills.sh/docs/cli) (`npx skills add` installs **only** the `SKILL.md` instructions, not the `pmgr` binary):
    ```bash
    npx skills add deanplus/project-manager
@@ -325,7 +324,7 @@ Use $project-mgr to record this update for my-project: active; finished the API
 refactor; next, add integration tests.
 ```
 
-**Why `SKILL.md` prohibits unauthorized `npx` fallbacks**: Unattended `npx --yes` downloads can silently switch CLI versions (for example falling back to npm `0.6.0` when a local build is required for remote mode), fail inside offline/sandboxed shells while resolving the native `better-sqlite3` addon, or trigger unintended future schema migrations. When `pmgr` is missing or lacks a capability, the agent asks you whether to install/upgrade or explicitly authorize a one-off `npx` run, and checks `<exact-command> --help` on the actual binary before operating. See [skills/project-mgr/SKILL.md](skills/project-mgr/SKILL.md).
+**Why `SKILL.md` prohibits unauthorized `npx` fallbacks**: Unattended `npx --yes` downloads can silently switch CLI versions (for example falling back to an older `<= 0.6.0` build that ignores `config.env` and `PMGR_REMOTE_URL`), fail inside offline/sandboxed shells while resolving the native `better-sqlite3` addon, or trigger unintended future schema migrations. When `pmgr` is missing or lacks a capability, the agent asks you whether to install/upgrade or explicitly authorize a one-off `npx` run, and checks `<exact-command> --help` on the actual binary before operating. See [skills/project-mgr/SKILL.md](skills/project-mgr/SKILL.md).
 
 ### Option B: Shared LAN / Remote Ledger
 
@@ -358,7 +357,7 @@ Security and protocol contract:
 #### 2. Connect client machines via Native CLI remote mode
 
 > [!IMPORTANT]
-> **Availability**: Native CLI remote mode (`config.env` / `PMGR_REMOTE_URL`) is not included in the published npm `0.6.0` package yet. It requires a build from a revision/release that contains CLI remote support (build with `pnpm install --frozen-lockfile && pnpm build`, then run `node /absolute/path/to/project-mgr/dist/cli.js` or link it into `PATH`). Before running remote ledger commands, always verify that `<exact-command> --help` lists **both** `PMGR_REMOTE_URL` and `PMGR_CONFIG_PATH`.
+> **Availability**: Native CLI remote mode (`config.env` / `PMGR_REMOTE_URL`) requires **`project-mgr` 0.7.0+** (or a source build via `pnpm install --frozen-lockfile && pnpm build`). Older releases (`<= 0.6.0`) ignore `config.env`, `PMGR_CONFIG_PATH`, and `PMGR_REMOTE_URL`. Before running remote or config-selected ledger commands, always verify that `<exact-command> --help` lists **both** `PMGR_REMOTE_URL` and `PMGR_CONFIG_PATH`.
 
 With a remote-capable build, all 13 standard commands (`current`, `history`, `next`, `todos`, `projects`/`list`, `at`, `set-project`, `add`, `todo-add`, `todo-update`, `todo-convert`, `complete`, `revoke-completion`) talk directly to `pmgr mcp --http` with one config file and no per-client MCP registration.
 

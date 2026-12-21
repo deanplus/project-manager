@@ -1,6 +1,6 @@
 {
   "name": "project-mgr",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Local-first project status ledger with append-only history and mutable Todos",
   "type": "module",
   "bin": {
