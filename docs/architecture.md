@@ -2,35 +2,34 @@
 
 ## Design goals
 
-`project-mgr` is a local, single-machine, append-only project status ledger. The first release follows four principles:
+`project-mgr` is a local-first project status ledger combining an **append-only status timeline** (immutable status snapshots, stored `nextTodoUids` refs, and completion/revocation events) with **mutable current state** (project metadata and Todos). Core principles:
 
-- History is never overwritten: every write appends a status snapshot.
-- One source of truth: the CLI and any future interfaces must reuse the same domain and database logic.
+- History snapshots and completion events are never overwritten: every status write appends a snapshot, while `history.nextTodos` resolves live Todo titles/statuses and `at` returns stored snapshots without live Todo or completion resolution.
+- One source of truth: the CLI, local Web Dashboard (`src/server.ts`), and MCP server/bridge/remote client (`src/mcp.ts`) reuse the same domain and SQLite transaction logic.
 - Clear time semantics: distinguish when a status occurred from when the system recorded it.
-- Portable: exports can be imported into a new database to restore the status timeline.
-
-The first release has no work that needs to run continuously, so it provides neither an HTTP API nor PM2 configuration. Consider a service layer only when other local processes need a stable interface or background jobs.
+- Portable ledger records: `exportLedger()` exports entries, completion events, and Todos (v2–v5 bundles) that can be imported into a fresh database; full backups including project metadata use SQLite's online backup (`sqlite3 -readonly "$DB" ".backup '$BACKUP'"`) or stopped-writer file copies.
 
 ## Module boundaries
 
 ```text
-User / script
+User / script / AI agent
+    │
+    ├──► src/cli.ts     Argument parsing, config.env / target resolution, output formatting,
+    │        │          local dispatch or remote MCP HTTP tool dispatch
+    │        ├──► src/server.ts   Local Web Dashboard (pmgr serve) & localhost JSON API
+    │        ├──► src/mcp.ts      MCP stdio/Streamable HTTP server, --remote bridge,
+    │        │                    and callRemoteMcpTool client helper
+    │        └──► src/domain.ts   Types, field validation, time normalization, portable conversion
+    ▼
+src/db.ts               SQLite connection, read-only guards, migrations 1–6, transactions, queries
     │
     ▼
-src/cli.ts       Argument parsing, file input, output formatting, command-level constraints
-    │
-    ├──────────────► src/domain.ts
-    │                 Types, field validation, time normalization, portable record conversion
-    ▼
-src/db.ts        SQLite connection, migrations, transactions, idempotent writes, and queries
-    │
-    ▼
-SQLite file
+SQLite file (local or hosted via pmgr mcp --http)
 ```
 
-`src/index.ts` exports only public types and functions. Business validation does not depend on the CLI, so bulk imports and direct database API calls use the same rules.
+`src/index.ts` exports only public types and functions. Business validation does not depend on the CLI, so bulk imports, dashboard routes, MCP tools, and direct database API calls use the same rules.
 
-The CLI accepts `pmgr <action>` for `add`, `import`, `current`, `history`, `at`, `export`, `complete`, and `revoke-completion`; `pmgr status <action>` remains a compatible form. Both forms share the same validation and execution path.
+The CLI accepts `pmgr <action>` (and the compatible `pmgr status <action>` form) for all ledger commands (`add`, `next`, `todo-add`, `todos`, `todo-update`, `todo-convert`, `complete`, `revoke-completion`, `import`, `current`, `projects`, `list`, `set-project`, `history`, `at`, `export`, `migrate`, `mcp`, `serve`).
 
 ## Data model
 
@@ -56,11 +55,11 @@ Key `status_entries` fields:
 
 The `project_id, occurred_at DESC, id DESC` index supports current-status and history queries.
 
-## Initialization and migrations
+## Initialization, target resolution, and migrations
 
-After opening the database, `openLedger()` enables foreign keys, creates the migration table, and checks for and applies migrations 1 through 6 within a `BEGIN IMMEDIATE` transaction. The immediate transaction prevents migration checks and writes from interleaving when several local processes open the database for the first time at once.
-
-The database path is read from `PMGR_DB_PATH` first; otherwise, it uses the absolute path `~/.local/share/project-mgr/project-mgr.sqlite`, resolved from the current user's home directory. Non-memory databases create their parent directory automatically.
+- **Read-only guard**: Read-only CLI commands (`next`, `current`, `todos`, `projects`, `list`, `history`, `at`, `export`) open file-backed databases with `readonly: true, fileMustExist: true` and fail closed on missing, empty (0-byte), incomplete-schema, unmigrated (`< 6`), or newer (`> 6`) databases without creating files or running migrations. WAL mode may still require access to sidecar files or permission to create them in the parent directory.
+- **Writable initialization & migrations**: Writable CLI commands (`add`, `set-project`, `todo-add`, `todo-update`, `todo-convert`, `complete`, `revoke-completion`, `import`) and `pmgr migrate` open with `openLedger()` (enabling foreign keys and applying migrations 1 through 6 inside `BEGIN IMMEDIATE` so concurrent openers cannot interleave). `pmgr mcp --stdio` and `pmgr mcp --http` fail closed on missing or unmigrated ledgers unless `--init` is explicitly passed for a brand-new ledger.
+- **CLI target resolution**: Standard read/write CLI commands resolve their target in strict precedence: (1) explicit env `PMGR_DB_PATH` (local SQLite, bypassing config files) or `PMGR_REMOTE_URL` (remote `pmgr mcp --http` endpoint paired strictly with env `PMGR_MCP_TOKEN`; setting both fails closed); (2) config file at `PMGR_CONFIG_PATH` or default `~/.config/project-mgr/config.env` (`readBoundedConfigBuffer` enforces regular file, `<= 64 KiB`, valid UTF-8, allowed keys, absolute `PMGR_DB_PATH`, and same-source URL/token binding; POSIX `0600` is recommended for users, not enforced at runtime); (3) default local SQLite path `~/.local/share/project-mgr/project-mgr.sqlite` (non-memory writable opens create parent directories automatically). Host-local commands (`import`, `export`, `migrate`, `serve`) fail closed in remote mode; `--help`, `--version`, and `pmgr mcp` do not read `config.env`.
 
 ## Write flow
 
@@ -94,7 +93,8 @@ Exports have no record limit and read raw snapshots directly in oldest-to-newest
 - SQLite transactions guarantee atomic single writes and bulk imports.
 - `externalRef` is unique across the entire database; cross-project reuse is explicitly rejected.
 - Current status is derived from history; no separate cache table can drift.
-- Version 1 is for trusted local users and includes no authentication, authorization, multi-user synchronization, or encryption.
+- `exportLedger()` exports portable `entries`, `completions`, and `todos` (v2–v5) and does not include project `displayName`, `description`, `notes`, or metadata-only projects; complete consistent backups require SQLite online backup (`sqlite3 -readonly "$DB" ".backup '$BACKUP'"`) or copying files only after all writers/servers have stopped.
+- Local dashboard mutations (`pmgr serve`) enforce same-origin localhost `Host`/`Origin` checks and a 32 KiB body limit; remote Streamable HTTP MCP (`pmgr mcp --http`) enforces mandatory >=32-char `PMGR_MCP_TOKEN` Bearer auth on non-loopback bindings, browser `Origin` rejection (`403`), and a 128 KiB request limit (private-LAN / TLS / Tailscale deployment convention, not multi-tenant OAuth).
 - JSON arrays are stored as text. Evaluate a normalized schema only when cross-field full-text search or complex tag statistics are needed.
 
 ## Activity completion

@@ -300,7 +300,7 @@ function help(action?: string): string {
   return `Usage: pmgr <command> [options]
        pmgr status <command> [options]
 
-Local-first, append-only project status ledger.
+Local-first project status ledger with append-only history and mutable Todos.
 
 Commands:
 ${Object.entries(commandHelp)
@@ -319,9 +319,9 @@ Environment:
   PMGR_MCP_TOKEN      Bearer token for PMGR_REMOTE_URL or pmgr mcp
   PMGR_CONFIG_PATH    Config env file path (default: ~/.config/project-mgr/config.env)
 
-Examples:
-  pmgr current --json
+Examples (write commands update the currently selected ledger):
   pmgr add --project demo --status active --summary "Work started"
+  pmgr current --json
   pmgr help history
 `;
 }

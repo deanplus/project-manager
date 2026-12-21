@@ -21,8 +21,14 @@ test("help and version do not open the ledger; aliases and command help work", (
   process.env.PMGR_DB_PATH = db;
   try {
     for (const args of [[], ["-h"], ["--help"], ["help"]]) {
-      assert.match(execute(args), /Usage: pmgr <command>/);
-      assert.match(execute(args), /PMGR_DB_PATH/);
+      const helpOutput = execute(args);
+      assert.match(helpOutput, /Usage: pmgr <command>/);
+      assert.match(helpOutput, /append-only history and mutable Todos/);
+      assert.match(helpOutput, /PMGR_DB_PATH/);
+      assert.ok(
+        helpOutput.indexOf("pmgr add --project demo") <
+          helpOutput.indexOf("pmgr current --json"),
+      );
     }
     for (const action of [
       "add",

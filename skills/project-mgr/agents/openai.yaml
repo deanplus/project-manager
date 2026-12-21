@@ -1,4 +1,4 @@
 interface:
   display_name: "project-mgr"
-  short_description: "Append and query local project status history"
-  default_prompt: "Use $project-mgr to record or query this project status history."
+  short_description: "Track project status history and Todos (local or remote)"
+  default_prompt: "Use $project-mgr to inspect or update project status history and Todos."

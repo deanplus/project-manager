@@ -12,7 +12,10 @@
 
 ### Changed
 
-- Update `skills/project-mgr/SKILL.md`, `README.md`, and `README_CN.md` to make the `pmgr` CLI primary for shell-capable agents (local or remote via one config file), reserve MCP mode for clients without shell access, align `README` Skill install notes with the installed-CLI rule, and note host-side backup before remote `todo-convert --all`.
+- Update `skills/project-mgr/SKILL.md`, `skills/project-mgr/agents/openai.yaml`, `README.md`, `README_CN.md`, `docs/architecture.md`, `package.json`, and CLI `help()` to:
+  - Accurately describe `project-mgr` as a local-first project status ledger combining an append-only status timeline with mutable project metadata and Todos (clarifying live `history.nextTodos` resolution vs. raw `at` snapshots).
+  - Make the `pmgr` CLI primary for shell-capable agents (local or remote via one config file), reserve MCP mode for clients without shell access, refine the `npx` policy to prohibit unauthorized downloads/silent version switching while allowing explicit user-authorized one-off runs with exact-binary `--help` checks, and add a new-local-ledger bootstrap rule in `SKILL.md`.
+  - Restructure `README.md` and `README_CN.md` for external first-time users: separate released npm `0.6.0` from remote-capable builds, replace the broken initial `pmgr current` example with an isolated `mktemp -d` write-first demo and explicit real-ledger initialization (checking `PMGR_CONFIG_PATH`), switch user examples from `pnpm start` to `pmgr`, present a unified Todo model (`add --next` / `todo-add` / `add --next-todo`), and clarify `pmgr export` scope vs. consistent SQLite `.backup` full backups (`sqlite3 -readonly`).
 
 ## 0.6.0 - 2026-12-20
 

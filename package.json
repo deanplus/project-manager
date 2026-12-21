@@ -1,7 +1,7 @@
 {
   "name": "project-mgr",
   "version": "0.6.0",
-  "description": "Local-first append-only project status ledger",
+  "description": "Local-first project status ledger with append-only history and mutable Todos",
   "type": "module",
   "bin": {
     "pmgr": "dist/cli.js"
