@@ -28,6 +28,7 @@ npx --yes --package project-mgr pmgr --help
 
 > [!NOTE]
 > The published npm `0.6.0` package includes the local CLI, Web Dashboard (`pmgr serve`), read-only guard / `pmgr migrate`, and MCP (`--stdio`, `--http`, `--remote`). **Native CLI remote mode** (`config.env` / `PMGR_REMOTE_URL`) is not yet in npm `0.6.0` and requires a build from a revision/release that includes CLI remote support (see [Native CLI remote mode](#2-connect-client-machines-via-native-cli-remote-mode)).
+> Released `0.6.0` also ignores local database paths in `config.env`. When relying on `PMGR_CONFIG_PATH`, `config.env`, or `PMGR_REMOTE_URL` to select any ledger, check the exact command's help for both `PMGR_REMOTE_URL` and `PMGR_CONFIG_PATH` before running ledger commands. For an explicitly selected local SQLite ledger, use `PMGR_DB_PATH` with `PMGR_REMOTE_URL` unset.
 
 ### 2. Try in an isolated sandbox ledger
 
@@ -69,7 +70,7 @@ env -u PMGR_REMOTE_URL PMGR_DB_PATH="$HOME/.local/share/project-mgr/project-mgr.
   --next "Define the first milestone"
 ```
 
-When no remote config or env override is set, subsequent commands like `pmgr current`, `pmgr next`, and `pmgr serve` use that default database automatically.
+Subsequent commands like `pmgr current`, `pmgr next`, and `pmgr serve` use the default database automatically only when neither environment variables nor a config file select another target. Otherwise continue passing the explicit local database path (with `PMGR_REMOTE_URL` unset), or configure that path in a config file supported by your build.
 
 ## CLI Help & Version
 
@@ -112,7 +113,7 @@ Key optional arguments:
 - `--description` / `--notes`: Update project metadata alongside local `add` (rejected in remote mode; use `pmgr set-project` instead).
 - `--at`: ISO 8601 timestamp with timezone for when the status occurred (defaults to now).
 - `--source`: `human`, `agent`, or `import` (defaults to `human`).
-- `--external-ref`: Globally unique idempotency key. Replaying the same key on the same project returns the existing snapshot (`inserted: false`); using it on another project fails.
+- `--external-ref`: Globally unique idempotency key. Replaying the same key on the same project returns the existing snapshot; using it on another project fails. The CLI prints the entry itself (MCP `add_status` also returns an `inserted` flag). A replay does not apply new Todo closures, but explicitly supplied `--completes` links can still be applied to the existing snapshot. Do not reuse a key for a distinct update.
 - `--json`: Emit stable JSON.
 
 ### Manage Todos (`--next`, `todo-add`, `todo-update`, `next`)
@@ -128,10 +129,11 @@ Key optional arguments:
 Core rules:
 
 - **Canonical daily checklist**: Use `pmgr next [--project <name>] [--json]` (also `pmgr status next`). Do not merge `nextSteps`, `nextTodos`, and `todos` by hand.
+- **Reconcile before and after each update**: Run `pmgr next --project P --json` before `add`. Keep an existing UID for the same deliverable or occurrence, explicitly cancel superseded work with `--cancel-todo` in the same `add` and record why in `--progress`, and leave independent work open. Reconcile only commitments the update touches. Read `next` again after writing, and check final statuses with `todos` when needed. If initializing a confirmed brand-new local ledger, the initial missing-file error is expected; initialize it and read back afterward.
 - **Carry mode by default**: Plain CLI `add` carries existing open pins instead of clearing them, and `--next` appends new work. Exact trimmed, case-sensitive titles reuse an existing open Todo in the project (or an unassigned Todo already pinned on it), preferring a current pin, then oldest by creation time and UID. Duplicate new titles within one `add` still create separate Todos. Use `--replace-next` to replace or clear pins without closing Todos.
 - **Atomic closures with `add`**: Pass repeatable `--done-todo <uid>` and `--cancel-todo <uid>` to close Todos in the same transaction as the new snapshot. No Todo is ever automatically cancelled by age or similarity.
 - **`todo-add` specifics**: Every `todo-add` call creates a new distinct UID without appending a snapshot. Passing `--project` requires the project to already exist. Unassigned Todos (`project: null`) can be created without `--project` and later pinned on a project via `add --next-todo <uid>` while staying unassigned; once referenced in any `nextTodoUids` or linked to a source entry, a Todo's project cannot be changed.
-- **Mixed staging (`todo-add` + `add --next-todo`) & failure recovery**: `add` rejects combining `--next` and `--next-todo`. To pin an existing unpinned Todo while adding new work, run `pmgr todo-add --project P --title "<new>" --json` for each new item (recording every returned UID), then run one `pmgr add --project P --status <status> --summary "..." --next-todo <existing> --next-todo <new> [--cancel-todo <old>] --json`. Because these commands are not one transaction and `add` commits before printing its result, after any failure or uncertain outcome read `pmgr current --project P --json`, `pmgr todos --project P --json`, and complete paged history (`pmgr history --project P --limit 100 --offset <n> --json` until a page has fewer than 100 rows, without `--since`) before retrying or cleaning up. Keep every staged Todo if the snapshot exists; otherwise cancel (`todo-update --uid <uid> --status cancelled`) or reuse only UIDs recorded from this attempt that no snapshot references. If state is unreadable or a UID was lost, change nothing and report it.
+- **Mixed staging (`todo-add` + `add --next-todo`) & failure recovery**: `add` rejects combining `--next` and `--next-todo`, and duplicate UIDs in one list. To pin an existing unpinned Todo while adding new work, run `pmgr todo-add --project P --title "<new>" --json` for each new item (recording every returned UID), then run one `pmgr add --project P --status <status> --summary "..." --next-todo <existing> --next-todo <new> [--cancel-todo <old>] --json`. Because these commands are not one transaction and `add` commits before printing its result, after any failure or uncertain outcome read `pmgr current --project P --json`, `pmgr todos --project P --json`, and complete paged history (`pmgr history --project P --limit 100 --offset <n> --json` until a page has fewer than 100 rows, without `--since`) before retrying or cleaning up. If a snapshot has this write's summary and staged UIDs, keep every staged Todo and do not retry. Otherwise cancel (`todo-update --uid <uid> --status cancelled`) or reuse only UIDs recorded from this attempt that no snapshot references. Re-plan before an `add` with incomplete staging; a title or creation-time match does not establish ownership. If state is unreadable or a UID was lost, change nothing for the affected Todos and report it.
 
 #### Scheduling & editing Todos (`todo-add`, `todo-update`)
 
@@ -150,6 +152,7 @@ pmgr todo-update --uid <todo-uuid> --status completed --json
 - Timestamps must be whole-second ISO 8601 with an explicit timezone (`YYYY-MM-DDTHH:mm:ssZ` or `YYYY-MM-DDTHH:mm:ss±HH:mm`, offset hours `00`–`23`, minutes `00`–`59`, `-00:00` is UTC; date-only, fractional seconds, `24:00`, leap seconds, and lowercase `t`/`z` are rejected). Stored and emitted output is canonical UTC.
 - Title is required (trimmed, 1–2,000 characters). `--content` is optional multiline plain text up to 8,000 JS code units (blank/whitespace-only normalizes to `null`; `--content ""` is an error—use `--clear-content`). Clear flags conflict with their value flags, and CLI values starting with `--` are unsupported.
 - `todo-update` atomically patches supplied fields (`title`, `content`, `startAt`, `dueAt`, `status`, `project`) while leaving omitted fields unchanged. It writes no snapshot or audit record; if old wording or reschedule evidence matters, follow with `pmgr add --progress ...`.
+- A reschedule of the same deliverable or occurrence keeps its UID via `todo-update --due-at`; cancel and create a new Todo only if the deliverable, occurrence, or scope changes. Future and overdue open Todos remain visible.
 - `next`, `current`, and `todos` text output appends ` [due <UTC>]` when `dueAt` is set; full metadata is exposed in `--json`.
 
 #### Actions vs. watch items & legacy conversion
@@ -163,15 +166,24 @@ A Todo is concrete work someone can start and finish by working on it:
 | Watch        | Repo `todo.md` (gate/evidence) and a scheduled task for check time; mention in `--progress`                  |
 | Disclaimer   | `--progress` only (e.g., unpushed commits, awaiting deploy/approval, unverified rounds—do not create a Todo) |
 
+A watch Todo can be retired only after every gate and its evidence is recorded in the owning record and any promised check is in a verified scheduled task. Record those destinations in `--progress` when cancelling it.
+
 Legacy string `nextSteps` remain readable until explicitly converted with `pmgr todo-convert` (idempotent, appends no snapshot):
 
 ```bash
 pmgr todo-convert --entry <id-or-uid> --index 0 --json
 pmgr todo-convert --project my-project --json
-# Back up on the ledger host before an explicit user-run conversion of all legacy sources:
-sqlite3 -readonly "$DB" ".backup '$BACKUP'"
-pmgr todo-convert --all --json
 ```
+
+For an explicitly requested conversion of every current legacy source, set `$DB` to the intended absolute local ledger path and `$BACKUP` to a new, absolute backup file path on the ledger host. Convert only after a successful full backup of that same ledger:
+
+```bash
+test -n "$DB" && test -n "$BACKUP" && test ! -e "$BACKUP" && \
+  sqlite3 -readonly "$DB" ".backup '$BACKUP'" && \
+  env -u PMGR_REMOTE_URL PMGR_DB_PATH="$DB" pmgr todo-convert --all --json
+```
+
+While any legacy index is unconverted, a plain carry-mode `add` preserves the full legacy list and its source UID. New next work then requires conversion or `--replace-next`. After all indices have Todos, the next carry-mode `add` materializes open refs in index order; historical snapshots remain unchanged.
 
 See [skills/project-mgr/SKILL.md](skills/project-mgr/SKILL.md) for the full agent reconciliation checklist and [Architecture](https://github.com/deanplus/project-manager/blob/main/docs/architecture.md) (local path `docs/architecture.md` in a source checkout) for carry/migration internals and known retry limitations (L2/L3).
 
@@ -214,7 +226,7 @@ pmgr complete --entry 12 --by 18 --source agent --json
 pmgr revoke-completion --entry 12 --by 18 --reason "Acceptance still pending" --source agent --json
 ```
 
-Completion links require the same project, a strictly later follow-up occurrence time, and at most one active completion source per target (revoke before replacing).
+Inspect `history --project P --json` first. Link an earlier entry only when all its commitments, including blockers and next steps, have been resolved; missing `completedBy` alone does not establish unfinished work. Completion links require the same project, a strictly later follow-up occurrence time, and at most one active completion source per target (revoke before replacing). Repeating an identical active link is a no-op. `add --completes` writes the snapshot and links atomically; completion annotations reflect current evidence independently of history date filters.
 
 ### Local Web Dashboard (`pmgr serve`) & REST API
 
@@ -249,10 +261,11 @@ Dashboard security and behavior boundaries:
 - **Portable export & import**:
   ```bash
   pmgr export --format jsonl > project-statuses.jsonl
-  PMGR_DB_PATH=/absolute/path/restored.sqlite pmgr import project-statuses.jsonl
-  # Equivalent: pmgr import --file project-statuses.jsonl --json
+  env -u PMGR_REMOTE_URL PMGR_DB_PATH=/absolute/path/restored.sqlite pmgr import project-statuses.jsonl
+  # Same explicit target with --file:
+  env -u PMGR_REMOTE_URL PMGR_DB_PATH=/absolute/path/restored.sqlite pmgr import --file project-statuses.jsonl --json
   ```
-  Exports order entries oldest-to-newest and omit internal numeric `id`s (emitting v2–v5 bundles depending on whether Todos/refs are present; v5 includes Todo `startAt`/`dueAt`/`content`). `import` accepts legacy objects/arrays/JSONL and v2–v5 bundles, validates every record first, rejects unknown fields/conflicts/dangling or cross-project refs, and applies the whole file atomically in one transaction. Re-importing an identical bundle is idempotent.
+  Exports order entries oldest-to-newest and omit internal numeric `id`s (emitting v2–v5 bundles depending on whether Todos/refs are present; exports with Todos use v5, which requires `startAt`/`dueAt`/`content` keys even when null). `import` accepts legacy objects/arrays/JSONL and v2–v5 bundles, validates every record first, rejects unknown fields/conflicts/dangling or cross-project refs, and applies the whole file atomically in one transaction. Re-importing an identical bundle is idempotent. Restore into a fresh database; independently migrated legacy copies can have different UUIDs, and divergent records or event chains are rejected.
   > [!WARNING]
   > Before writing Todo scheduling/content metadata against a persistent ledger, back up, upgrade/build the new code, and restart all writers and dashboards. An older build (`< 0.5.3`) can open a migrated database but omit `startAt`/`dueAt`/`content` from its export—do not treat an old-build export as a complete backup.
 
@@ -347,17 +360,19 @@ Security and protocol contract:
 > [!IMPORTANT]
 > **Availability**: Native CLI remote mode (`config.env` / `PMGR_REMOTE_URL`) is not included in the published npm `0.6.0` package yet. It requires a build from a revision/release that contains CLI remote support (build with `pnpm install --frozen-lockfile && pnpm build`, then run `node /absolute/path/to/project-mgr/dist/cli.js` or link it into `PATH`). Before running remote ledger commands, always verify that `<exact-command> --help` lists **both** `PMGR_REMOTE_URL` and `PMGR_CONFIG_PATH`.
 
-With a remote-capable build, all 13 standard commands (`current`, `history`, `next`, `todos`, `projects`, `list`, `at`, `set-project`, `add`, `todo-add`, `todo-update`, `todo-convert`, `complete`, `revoke-completion`) talk directly to `pmgr mcp --http` with one config file and no per-client MCP registration.
+With a remote-capable build, all 13 standard commands (`current`, `history`, `next`, `todos`, `projects`/`list`, `at`, `set-project`, `add`, `todo-add`, `todo-update`, `todo-convert`, `complete`, `revoke-completion`) talk directly to `pmgr mcp --http` with one config file and no per-client MCP registration.
 
-Create a `0600` config file at `~/.config/project-mgr/config.env` (overrideable via `PMGR_CONFIG_PATH`):
+Create a new `0600` config file at `~/.config/project-mgr/config.env` (overrideable via `PMGR_CONFIG_PATH`). If a config already exists, review the intended target and set its permissions to `0600` before editing it; `umask` alone does not change an existing file's mode.
 
 ```bash
-umask 077
-mkdir -p ~/.config/project-mgr
+(umask 077
+mkdir -p ~/.config/project-mgr &&
+set -C &&
 cat > ~/.config/project-mgr/config.env <<'EOF'
 PMGR_REMOTE_URL=http://192.168.x.x:3100/mcp
 PMGR_MCP_TOKEN=<literal-64-hex-token>
 EOF
+)
 ```
 
 You can alternatively point `config.env` to a local SQLite file with an absolute `PMGR_DB_PATH=/absolute/path/to/project-mgr.sqlite`, or override per-command via environment variables (`PMGR_DB_PATH` for local SQLite, or `PMGR_REMOTE_URL` + `PMGR_MCP_TOKEN` for remote).
@@ -367,7 +382,7 @@ Rules and boundaries:
 - **Precedence & strict credential binding**: Setting both `PMGR_DB_PATH` and `PMGR_REMOTE_URL` fails closed. Explicit `PMGR_DB_PATH` bypasses `config.env` and `PMGR_CONFIG_PATH` (keeping isolated test runs deterministic). `PMGR_REMOTE_URL` and `PMGR_MCP_TOKEN` are strictly bound to the same source (`config.env` never attaches an ambient `PMGR_MCP_TOKEN`, and env `PMGR_REMOTE_URL` never reads a token from `config.env`).
 - **Config loading & permissions**: Always protect `config.env` with `chmod 600` and use plaintext HTTP only on a trusted private LAN or behind TLS/Tailscale. At runtime, the loader enforces fail-closed structural checks (must be a regular file, `<= 64 KiB`, valid UTF-8, only allowed keys `PMGR_REMOTE_URL`, `PMGR_MCP_TOKEN`, `PMGR_MCP_MAX_RESPONSE_BYTES`, `PMGR_DB_PATH`, no duplicate or unknown keys, no relative `PMGR_DB_PATH`, and dangling symlinks at default `config.env` fail closed); note that POSIX file mode bits are not rejected at runtime.
 - **No automatic write retries**: Each remote CLI command opens a short-lived MCP session, runs the tool call once, validates required response fields, and attempts `DELETE` cleanup in `finally`. Pre-execution rejections (`401`/`403`/`413`/validation errors) fail cleanly; post-dispatch transport/timeout/`5xx`/malformed errors on writes report an uncertain write outcome without retrying.
-- **Remote boundaries**: `add --description` and `add --notes` are rejected in remote mode (use `pmgr set-project` separately to preserve atomicity). Optional remote `--project` filters apply canonical slug validation, and request bodies are bounded by the server's 128 KiB MCP limit. Host-local commands (`import`, `export`, `migrate`, `serve`) fail closed in remote mode; run them on the ledger host or set `PMGR_DB_PATH`. `pmgr --help`, `pmgr --version`, and `pmgr mcp` do not read `config.env`.
+- **Remote boundaries**: `add --description` and `add --notes` are rejected in remote mode (use `pmgr set-project` separately; the metadata and snapshot writes are separate transactions). Optional remote `--project` filters apply canonical slug validation, and request bodies are bounded by the server's 128 KiB MCP limit. Host-local commands (`import`, `export`, `migrate`, `serve`) fail closed in remote mode; run them on the ledger host or set `PMGR_DB_PATH` with `PMGR_REMOTE_URL` unset. `pmgr --help`, `pmgr --version`, and `pmgr mcp` do not read `config.env`; for `pmgr mcp --stdio` or `--http`, explicitly set the host's `PMGR_DB_PATH`.
 
 ### Option C: Desktop GUI clients without shell access (`pmgr mcp`)
 
@@ -392,11 +407,10 @@ Requires **Node.js 22+** and **pnpm 10.30.2**.
 
 ```bash
 pnpm install --frozen-lockfile
-cp .env_sample .env
 pnpm build
 ```
 
-`.env_sample` documents all environment settings; `.env` is ignored by Git. `pnpm start` (built `dist/cli.js`) and `pnpm pmgr` (TypeScript via `tsx`) load the root `.env`, with existing shell environment variables taking precedence. Use literal absolute paths in `.env` (`~` and `$HOME` are not expanded).
+For optional local development settings, `.env_sample` provides a database path and dashboard port example. Copy it to `.env` only if you do not already have one; `.env` is ignored by Git. `pnpm start` (built `dist/cli.js`) and `pnpm pmgr` (TypeScript via `tsx`) load the root `.env`, with existing shell environment variables taking precedence. Use literal absolute paths in `.env` (`~` and `$HOME` are not expanded).
 
 ```bash
 pnpm start --help

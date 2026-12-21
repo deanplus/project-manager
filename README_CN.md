@@ -28,6 +28,7 @@ npx --yes --package project-mgr pmgr --help
 
 > [!NOTE]
 > 已发布的 npm `0.6.0` 包含本地 CLI、Web 看板（`pmgr serve`）、只读防呆 / `pmgr migrate` 以及 MCP（`--stdio`、`--http`、`--remote`）。**原生 CLI 远程模式**（`config.env` / `PMGR_REMOTE_URL`）尚未包含在 npm `0.6.0` 中，需要从包含该能力的提交/版本构建（详见[原生 CLI 远程模式](#2-在客户端机器配置原生-cli-远程模式)）。
+> 已发布的 `0.6.0` 也会忽略 `config.env` 中的本地数据库路径。依赖 `PMGR_CONFIG_PATH`、`config.env` 或 `PMGR_REMOTE_URL` 选择任何账本时，请在运行账本命令前确认实际调用的命令的帮助中同时包含 `PMGR_REMOTE_URL` 和 `PMGR_CONFIG_PATH`。明确选择本地 SQLite 账本时，请指定 `PMGR_DB_PATH` 并取消设置 `PMGR_REMOTE_URL`。
 
 ### 2. 在隔离的演示账本中快速体验
 
@@ -69,7 +70,7 @@ env -u PMGR_REMOTE_URL PMGR_DB_PATH="$HOME/.local/share/project-mgr/project-mgr.
   --next "确定首个里程碑"
 ```
 
-未配置远程地址或环境变量覆盖时，后续直接运行 `pmgr current`、`pmgr next`、`pmgr serve` 即可访问该默认账本。
+只有在环境变量和配置文件均未选中其他目标时，后续直接运行 `pmgr current`、`pmgr next`、`pmgr serve` 才会自动访问该默认账本。否则请继续显式指定本地数据库路径（并取消设置 `PMGR_REMOTE_URL`），或在所用构建支持的配置文件中指定该路径。
 
 ## CLI 帮助与版本
 
@@ -112,7 +113,7 @@ pmgr add \
 - `--description` / `--notes`：本地 `add` 时顺带更新项目元数据（远程模式下拒绝，请改用 `pmgr set-project`）。
 - `--at`：状态实际发生时间（带时区的 ISO 8601 时间戳，默认当前时间）。
 - `--source`：`human`、`agent` 或 `import`（默认 `human`）。
-- `--external-ref`：全局唯一幂等键。同项目重复写入返回已有记录（`inserted: false`）；跨项目复用会报错。
+- `--external-ref`：全局唯一幂等键。同项目重复写入返回已有记录；跨项目复用会报错。CLI 输出快照本身（MCP `add_status` 还返回 `inserted` 标志）。重复写入不会应用新的 Todo 关闭操作，但显式传入的 `--completes` 链接仍可应用于已有快照。不同更新不要复用同一个键。
 - `--json`：输出稳定 JSON。
 
 ### 管理待办（`--next`、`todo-add`、`todo-update`、`next`）
@@ -128,10 +129,11 @@ pmgr add \
 核心规则：
 
 - **标准每日清单**：统一使用 `pmgr next [--project <name>] [--json]`（也支持 `pmgr status next`），不要手工拼接 `nextSteps`、`nextTodos` 和 `todos`。
+- **每次更新前后对账**：在 `add` 前运行 `pmgr next --project P --json`。同一交付或同一次行动保留原 UID；已被替代的任务在同一 `add` 中用 `--cancel-todo` 取消，并在 `--progress` 记录原因；独立任务继续保留。只核对本次更新涉及的承诺。写入后再次查询 `next`，必要时用 `todos` 核对最终状态。对于明确初始化的全新本地账本，首次读取报文件不存在时可初始化并回读。
 - **默认 carry（沿用置顶）**：CLI `add` 默认保留现有未完成置顶，`--next` 负责追加。精确匹配（去首尾空白、区分大小写）的标题会复用该项目下已有未完成 Todo，或已置顶在该项目上的未归属 Todo（优先复用已置顶项，其次按创建时间和 UID 取最早者）。同一次 `add` 中重复的新标题仍会创建独立 Todo。使用 `--replace-next` 可显式替换或清空置顶，但不会关闭 Todo。
 - **同事务关闭待办**：在 `add` 中使用可重复的 `--done-todo <uid>` 和 `--cancel-todo <uid>`，可与新快照在同一事务内完成或取消 Todo。系统不会按时间或相似度自动取消任何 Todo。
 - **`todo-add` 特点**：每次 `todo-add` 都会创建新的独立 UID，不追加状态快照。指定 `--project` 时要求该项目已存在；不传 `--project` 可创建未归属 Todo（`project: null`），后续仍可通过 `add --next-todo <uid>` 置顶到某个项目且保持未归属。只要 Todo 被任何 `nextTodoUids` 引用或关联到来源快照，其所属项目就不可再变更。
-- **混合置顶（`todo-add` + `add --next-todo`）与失败恢复**：`add` 禁止同时传入 `--next` 与 `--next-todo`。若既要置顶已有未置顶 Todo 又要新增待办，请先逐条运行 `pmgr todo-add --project P --title "<新任务>" --json`（记录每个返回的 UID），再执行一次 `pmgr add --project P --status <状态> --summary "..." --next-todo <已有UID> --next-todo <新UID> [--cancel-todo <旧UID>] --json`。由于这几条命令不构成单个事务，且 `add` 先提交后输出结果，若发生失败或结果不确定，请先读取 `pmgr current --project P --json`、`pmgr todos --project P --json` 以及完整分页历史（循环执行 `pmgr history --project P --limit 100 --offset <n> --json` 直到某页少于 100 条，不要加 `--since`），再决定重试或清理：若目标快照已存在，保留所有新创建的 Todo；否则仅可取消（`todo-update --uid <uid> --status cancelled`）或复用本次明确记录且未被任何快照引用的 UID。若状态不可读或 UID 丢失，不要改动并直接报告。
+- **混合置顶（`todo-add` + `add --next-todo`）与失败恢复**：`add` 禁止同时传入 `--next` 与 `--next-todo`，也禁止在同一列表内重复 UID。若既要置顶已有未置顶 Todo 又要新增待办，请先逐条运行 `pmgr todo-add --project P --title "<新任务>" --json`（记录每个返回的 UID），再执行一次 `pmgr add --project P --status <状态> --summary "..." --next-todo <已有UID> --next-todo <新UID> [--cancel-todo <旧UID>] --json`。由于这几条命令不构成单个事务，且 `add` 先提交后输出结果，若发生失败或结果不确定，请先读取 `pmgr current --project P --json`、`pmgr todos --project P --json` 以及完整分页历史（循环执行 `pmgr history --project P --limit 100 --offset <n> --json` 直到某页少于 100 条，不要加 `--since`），再决定重试或清理：若已有快照包含本次摘要及新建 Todo 的 UID，保留所有新建 Todo，停止重试；否则仅可取消（`todo-update --uid <uid> --status cancelled`）或复用本次明确记录且未被任何快照引用的 UID。若创建阶段未完成，应重新规划后再执行 `add`；标题或创建时间匹配不足以确认 Todo 归属。若状态不可读或 UID 丢失，不要改动受影响的 Todo，直接报告。
 
 #### Todo 时间排期与编辑（`todo-add`、`todo-update`）
 
@@ -150,6 +152,7 @@ pmgr todo-update --uid <todo-uuid> --status completed --json
 - 时间格式必须为带显式时区的整秒 ISO 8601（`YYYY-MM-DDTHH:mm:ssZ` 或 `YYYY-MM-DDTHH:mm:ss±HH:mm`，偏移小时 `00`–`23`、分钟 `00`–`59`，`-00:00` 按 UTC 处理；拒绝仅日期、小数秒、`24:00`、闰秒及小写 `t`/`z`）。存储与输出统一为标准 UTC。
 - 标题必填（去首尾空白后 1–2,000 字符）。`--content` 为可选多行纯文本，最多 8,000 个 JS 码元（空白文本归一化为 `null`；`--content ""` 会报错，清空请使用 `--clear-content`）。`--clear-*` 与对应设值参数互斥；CLI 解析器不支持以 `--` 开头的值。
 - `todo-update` 在单事务内原子更新传入字段（`title`、`content`、`startAt`、`dueAt`、`status`、`project`），未传字段保持不变；不会写快照或审计记录，若需保留改期原因或旧文案证据，请另行执行 `pmgr add --progress ...`。
+- 同一交付或同一次行动改期时，通过 `todo-update --due-at` 保留原 UID；仅在交付、行动或范围变化时取消旧 Todo 并新建。未来与已逾期的未完成 Todo 都会显示。
 - 文本模式下的 `next`、`current`、`todos` 会在有截止时间时追加 ` [due <UTC>]`；完整字段见 `--json`。
 
 #### 行动项 vs 观察项与旧数据转换
@@ -163,15 +166,24 @@ Todo 仅用于“现在（或到期时）有人投入精力就能直接完成”
 | 观察项   | 仓库 `todo.md`（记录门禁与证据）+ 定时任务负责复查时间；在 `--progress` 中说明 |
 | 状态备注 | 仅写进 `--progress`（如未 push 提交、待部署/审批、本轮未验证项，不要建 Todo）  |
 
+只有在每个观察条件及证据已记录到所属文档，且承诺的检查已建立并验证定时任务后，才可取消对应的观察 Todo。取消时在 `--progress` 记录这些去向。
+
 历史旧快照中的字符串 `nextSteps` 保持可读，直到显式执行幂等的 `pmgr todo-convert`（不追加新快照）：
 
 ```bash
 pmgr todo-convert --entry <id-or-uid> --index 0 --json
 pmgr todo-convert --project my-project --json
-# 执行全量转换前请先在账本主机完成完整备份：
-sqlite3 -readonly "$DB" ".backup '$BACKUP'"
-pmgr todo-convert --all --json
 ```
+
+仅在明确要求转换全部当前旧版来源时，在账本主机上将 `$DB` 设为目标本地账本的绝对路径、`$BACKUP` 设为尚不存在的绝对备份文件路径。成功完整备份该账本后才执行转换：
+
+```bash
+test -n "$DB" && test -n "$BACKUP" && test ! -e "$BACKUP" && \
+  sqlite3 -readonly "$DB" ".backup '$BACKUP'" && \
+  env -u PMGR_REMOTE_URL PMGR_DB_PATH="$DB" pmgr todo-convert --all --json
+```
+
+只要仍有未转换的旧版索引，默认 carry 模式的 `add` 就会保留完整旧字符串列表及来源 UID。此时新增下一步须先转换或指定 `--replace-next`。全部索引均已转换为 Todo 后，下一次 carry 模式的 `add` 会按原索引顺序保存未完成 Todo 的引用；历史快照保持不变。
 
 完整的 Agent 对账细则见 [skills/project-mgr/SKILL.md](skills/project-mgr/SKILL.md)，底层存储、迁移与已知固定 UID 重试限制（L2/L3）见 [Architecture 文档](https://github.com/deanplus/project-manager/blob/main/docs/architecture.md)（源码仓库本地路径 `docs/architecture.md`）。
 
@@ -214,7 +226,7 @@ pmgr complete --entry 12 --by 18 --source agent --json
 pmgr revoke-completion --entry 12 --by 18 --reason "验收仍在进行" --source agent --json
 ```
 
-完成链接要求同项目、后续活动发生时间严格更晚，且每个目标最多只有一个有效完成来源（替换前需先撤销）。
+先查看 `history --project P --json`。只有在先前活动的全部承诺（含阻塞与下一步）均已解决时才建立完成链接；仅缺少 `completedBy` 无法证明工作尚未完成。完成链接要求同项目、后续活动发生时间严格更晚，且每个目标最多只有一个有效完成来源（替换前需先撤销）。重复添加相同有效链接是空操作。`add --completes` 原子写入快照和链接；完成标记依据当前证据，不受历史日期过滤影响。
 
 ### 本地 Web 看板（`pmgr serve`）与 REST API
 
@@ -249,10 +261,11 @@ pmgr serve --port 3000 --host 127.0.0.1 --no-open --json
 - **可移植导出与导入**：
   ```bash
   pmgr export --format jsonl > project-statuses.jsonl
-  PMGR_DB_PATH=/absolute/path/restored.sqlite pmgr import project-statuses.jsonl
-  # 等价形式：pmgr import --file project-statuses.jsonl --json
+  env -u PMGR_REMOTE_URL PMGR_DB_PATH=/absolute/path/restored.sqlite pmgr import project-statuses.jsonl
+  # 使用同一明确目标的 --file 形式：
+  env -u PMGR_REMOTE_URL PMGR_DB_PATH=/absolute/path/restored.sqlite pmgr import --file project-statuses.jsonl --json
   ```
-  导出按从旧到新排序并去除内部自增 `id`（按是否含 Todo/引用输出 v2–v5 bundle，v5 包含 Todo 的 `startAt`/`dueAt`/`content`）。`import` 兼容旧版对象/数组/JSONL 与 v2–v5 bundle，先全量校验、拒绝未知字段/冲突/悬空或跨项目引用，并在单事务内原子写入；重复导入同一份 bundle 幂等。
+  导出按从旧到新排序并去除内部自增 `id`（按是否含 Todo/引用输出 v2–v5 bundle，含 Todo 的导出采用 v5，即使为 null 也必须包含 `startAt`/`dueAt`/`content` 字段）。`import` 兼容旧版对象/数组/JSONL 与 v2–v5 bundle，先全量校验、拒绝未知字段/冲突/悬空或跨项目引用，并在单事务内原子写入；重复导入同一份 bundle 幂等。应恢复至全新数据库；独立迁移的旧版副本可能具有不同 UUID，冲突记录或分歧的事件链会被拒绝。
   > [!WARNING]
   > 对持久化账本写入 Todo 排期/正文前，请先备份、构建/升级新版代码并重启所有写入进程与看板。旧版本（`< 0.5.3`）虽然能打开已迁移数据库，但导出时会静默丢失 `startAt`/`dueAt`/`content`，不能将其导出结果当作完整备份。
 
@@ -347,17 +360,19 @@ openssl rand -hex 32
 > [!IMPORTANT]
 > **版本说明**：原生 CLI 远程模式（`config.env` / `PMGR_REMOTE_URL`）尚未包含在已发布的 npm `0.6.0` 包中，需从包含远程 CLI 能力的提交/版本构建（`pnpm install --frozen-lockfile && pnpm build`，随后执行 `node /absolute/path/to/project-mgr/dist/cli.js` 或链接到 `PATH`）。执行远程账本操作前，请先确认**实际调用的命令**执行 `--help` 时同时列出 `PMGR_REMOTE_URL` 与 `PMGR_CONFIG_PATH`。
 
-使用支持远程 CLI 的构建后，全部 13 个日常读写命令（`current`、`history`、`next`、`todos`、`projects`、`list`、`at`、`set-project`、`add`、`todo-add`、`todo-update`、`todo-convert`、`complete`、`revoke-completion`）只需一个配置文件即可直连 `pmgr mcp --http`，无需在各个 AI 客户端中配置 MCP。
+使用支持远程 CLI 的构建后，全部 13 个日常读写命令（`current`、`history`、`next`、`todos`、`projects`/`list`、`at`、`set-project`、`add`、`todo-add`、`todo-update`、`todo-convert`、`complete`、`revoke-completion`）只需一个配置文件即可直连 `pmgr mcp --http`，无需在各个 AI 客户端中配置 MCP。
 
-创建权限为 `0600` 的 `~/.config/project-mgr/config.env`（可用 `PMGR_CONFIG_PATH` 覆盖路径）：
+创建新的权限为 `0600` 的 `~/.config/project-mgr/config.env`（可用 `PMGR_CONFIG_PATH` 覆盖路径）。若配置文件已存在，请先核对目标，并在编辑前设置权限为 `0600`；`umask` 不会改变已有文件的权限。
 
 ```bash
-umask 077
-mkdir -p ~/.config/project-mgr
+(umask 077
+mkdir -p ~/.config/project-mgr &&
+set -C &&
 cat > ~/.config/project-mgr/config.env <<'EOF'
 PMGR_REMOTE_URL=http://192.168.x.x:3100/mcp
 PMGR_MCP_TOKEN=<字面量64位十六进制Token>
 EOF
+)
 ```
 
 也可以在 `config.env` 中写绝对路径 `PMGR_DB_PATH=/absolute/path/to/project-mgr.sqlite` 指向本地 SQLite，或通过环境变量按次覆盖（`PMGR_DB_PATH` 切本地，或 `PMGR_REMOTE_URL` + `PMGR_MCP_TOKEN` 切远程）。
@@ -367,7 +382,7 @@ EOF
 - **优先级与凭据同源绑定**：同时设置 `PMGR_DB_PATH` 与 `PMGR_REMOTE_URL` 会失败关闭；显式 `PMGR_DB_PATH` 会跳过 `config.env` 与 `PMGR_CONFIG_PATH`（确保隔离测试稳定）。`PMGR_REMOTE_URL` 与 `PMGR_MCP_TOKEN` 严格同源绑定（`config.env` 不会借用环境变量中的 `PMGR_MCP_TOKEN`，环境变量 `PMGR_REMOTE_URL` 也不会读取 `config.env` 中的 Token）。
 - **配置安全与运行时校验**：请始终为 `config.env` 设置 `chmod 600`，且明文 HTTP 仅限可信局域网或搭配 TLS/Tailscale 使用。运行时加载器强制执行结构校验（必须为普通文件、`<= 64 KiB`、合法 UTF-8、仅允许 `PMGR_REMOTE_URL`/`PMGR_MCP_TOKEN`/`PMGR_MCP_MAX_RESPONSE_BYTES`/`PMGR_DB_PATH`、拒绝未知键/重复键/相对 `PMGR_DB_PATH`，且默认路径上的悬空软链会失败关闭）；注意程序在运行时不会校验 POSIX 权限位。
 - **不自动重试写操作**：每次远程 CLI 调用建立短生命周期 MCP 会话、单次执行工具调用、校验必要返回字段并在 `finally` 中尝试 `DELETE` 清理会话。提交前被拒（`401`/`403`/`413`/参数校验错误）直接报错；写操作发出后的网络/超时/`5xx`/响应异常会报告写入结果不确定且不自动重试。
-- **远程模式边界**：远程 `add` 拒绝 `--description`/`--notes`（请单独使用 `pmgr set-project` 保证原子性）；可选远程 `--project` 遵循服务端 slug 校验且请求体受 128 KiB MCP 上限约束；本机账本专用命令（`import`、`export`、`migrate`、`serve`）在远程模式下失败关闭，请在账本主机运行或显式传入 `PMGR_DB_PATH`。`pmgr --help`、`pmgr --version` 与 `pmgr mcp` 不读取 `config.env`。
+- **远程模式边界**：远程 `add` 拒绝 `--description`/`--notes`（请单独使用 `pmgr set-project`，元数据和快照分属两次事务）；可选远程 `--project` 遵循服务端 slug 校验且请求体受 128 KiB MCP 上限约束；本机账本专用命令（`import`、`export`、`migrate`、`serve`）在远程模式下失败关闭，请在账本主机运行或显式传入 `PMGR_DB_PATH` 并取消设置 `PMGR_REMOTE_URL`。`pmgr --help`、`pmgr --version` 与 `pmgr mcp` 不读取 `config.env`；使用 `pmgr mcp --stdio` 或 `--http` 时请显式设置主机上的 `PMGR_DB_PATH`。
 
 ### 方式 C：无终端权限的桌面 GUI 客户端（`pmgr mcp`）
 
@@ -392,11 +407,10 @@ EOF
 
 ```bash
 pnpm install --frozen-lockfile
-cp .env_sample .env
 pnpm build
 ```
 
-`.env_sample` 提供全部环境配置示例；`.env` 已被 Git 忽略。`pnpm start`（运行构建产物 `dist/cli.js`）和 `pnpm pmgr`（通过 `tsx` 直接运行源码）会加载根目录 `.env`，且 shell 环境变量优先级更高。`.env` 中的路径请写字面量绝对路径（不展开 `~` 或 `$HOME`）。
+如需本地开发配置，`.env_sample` 提供数据库路径与看板端口示例。仅在 `.env` 尚不存在时将其复制为 `.env`；`.env` 已被 Git 忽略。`pnpm start`（运行构建产物 `dist/cli.js`）和 `pnpm pmgr`（通过 `tsx` 直接运行源码）会加载根目录 `.env`，且 shell 环境变量优先级更高。`.env` 中的路径请写字面量绝对路径（不展开 `~` 或 `$HOME`）。
 
 ```bash
 pnpm start --help

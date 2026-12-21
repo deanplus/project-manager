@@ -25,9 +25,9 @@ test("help and version do not open the ledger; aliases and command help work", (
       assert.match(helpOutput, /Usage: pmgr <command>/);
       assert.match(helpOutput, /append-only history and mutable Todos/);
       assert.match(helpOutput, /PMGR_DB_PATH/);
-      assert.ok(
-        helpOutput.indexOf("pmgr add --project demo") <
-          helpOutput.indexOf("pmgr current --json"),
+      assert.match(
+        helpOutput,
+        /Examples \(write commands update the currently selected ledger\):\n  pmgr add --project demo[^\n]*\n  pmgr current --json/,
       );
     }
     for (const action of [
