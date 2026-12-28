@@ -20,11 +20,13 @@ Install globally (recommended for predictable local execution, offline use, and 
 npm install --global project-mgr
 ```
 
-Or try a single command without installing globally:
+To try one command, use an empty directory outside the source checkout so npx does not pick up the unbuilt local package.
 
 ```bash
 npx --yes --package project-mgr pmgr --help
 ```
+
+This prints help once. It does not install `pmgr` on your PATH. The Bash examples below assume a global install. To keep using npx, replace each `pmgr` command with `npx --yes --package project-mgr pmgr`, keeping any preceding `env` and database settings in place.
 
 > [!NOTE]
 > **Native CLI remote mode** (`config.env` / `PMGR_REMOTE_URL`) requires **`project-mgr` 0.7.0+** (see [Native CLI remote mode](#2-connect-client-machines-via-native-cli-remote-mode)). Older releases (`<= 0.6.0`) ignore `config.env`, `PMGR_CONFIG_PATH`, and `PMGR_REMOTE_URL`, including local database paths in `config.env`. When relying on `PMGR_CONFIG_PATH`, `config.env`, or `PMGR_REMOTE_URL` to select any ledger, check the exact command's help for both `PMGR_REMOTE_URL` and `PMGR_CONFIG_PATH` before running ledger commands. For an explicitly selected local SQLite ledger, use `PMGR_DB_PATH` with `PMGR_REMOTE_URL` unset.
@@ -52,6 +54,8 @@ env -u PMGR_REMOTE_URL PMGR_DB_PATH="$DEMO_DB" pmgr history --project demo
 
 rm -rf "$DEMO_DIR"
 ```
+
+`add` prints the new snapshot as JSON. Look for `demo` with status `active` and “Inspect current status and open work” marked `[pinned]` in `current`. The same Todo and its UID appear in `next`, and `history` shows “Initialized the demo ledger”.
 
 ### 3. Initialize your real ledger
 

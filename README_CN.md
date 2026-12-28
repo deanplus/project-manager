@@ -20,11 +20,13 @@
 npm install --global project-mgr
 ```
 
-也可以不全局安装，单次试用：
+也可以在源码仓库之外的空目录里用 npm 单次试用，避免 npx 选中尚未构建的本地包。
 
 ```bash
 npx --yes --package project-mgr pmgr --help
 ```
+
+这条命令只显示帮助，运行后不会留下全局的 `pmgr` 命令。下文的 Bash 示例默认已全局安装。仅用 npx 试跑时，把每条命令中的 `pmgr` 换成 `npx --yes --package project-mgr pmgr`，保留前面的 `env` 和数据库路径设置。
 
 > [!NOTE]
 > **原生 CLI 远程模式**（`config.env` / `PMGR_REMOTE_URL`）需要 **`project-mgr` 0.7.0+**（详见[原生 CLI 远程模式](#2-在客户端机器配置原生-cli-远程模式)）。旧版本（`<= 0.6.0`）会忽略 `config.env`、`PMGR_CONFIG_PATH` 和 `PMGR_REMOTE_URL`，包括 `config.env` 中的本地数据库路径。依赖 `PMGR_CONFIG_PATH`、`config.env` 或 `PMGR_REMOTE_URL` 选择任何账本时，请在运行账本命令前确认实际调用的命令的帮助中同时包含 `PMGR_REMOTE_URL` 和 `PMGR_CONFIG_PATH`。明确选择本地 SQLite 账本时，请指定 `PMGR_DB_PATH` 并取消设置 `PMGR_REMOTE_URL`。
@@ -52,6 +54,8 @@ env -u PMGR_REMOTE_URL PMGR_DB_PATH="$DEMO_DB" pmgr history --project demo
 
 rm -rf "$DEMO_DIR"
 ```
+
+`add` 打印新快照的 JSON。`current` 应显示 `demo` 处于 `active` 状态，待办「查看当前状态与待办清单」标有 `[pinned]`。`next` 列出同一条待办及其 UID，`history` 显示「初始化演示账本」这条快照。
 
 ### 3. 初始化正式账本
 
