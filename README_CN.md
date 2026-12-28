@@ -20,7 +20,7 @@
 npm install --global project-mgr
 ```
 
-也可以在源码仓库之外的空目录里用 npm 单次试用，避免 npx 选中尚未构建的本地包。
+也可以在源码仓库之外的空目录里用 npx 单次试用，避免 npx 选中尚未构建的本地包。
 
 ```bash
 npx --yes --package project-mgr pmgr --help
